@@ -1,0 +1,34 @@
+name: CI Self-Tests & Low-Risk Audit
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install numpy
+        run: pip install numpy
+      - name: Compile & Low-Risk Security Audit
+        run: |
+          python3 -m py_compile orca_flexi_bobblehead_studio_any.py
+          python3 -c '
+          import re, sys
+          src = open("orca_flexi_bobblehead_studio_any.py", encoding="utf-8").read()
+          pats = [r"\bsubprocess\b", r"\bos\.system\b", r"\beval\s*\(", r"\bexec\s*\(",
+                  r"\burllib\b", r"\brequests\b", r"\bhttp\.client\b", r"\bsocket\b",
+                  r"\bctypes\b", r"\bshutil\b", r"\bpathlib\b", r"(?<![.\w])open\s*\("]
+          bad = [p for p in pats if re.search(p, src)]
+          if bad:
+              print("Forbidden tokens:", bad); sys.exit(1)
+          print("Low-Risk audit: PASS")
+          '
+      - name: Run 12 Geometric Self-Tests
+        run: python3 orca_flexi_bobblehead_studio_any.py
