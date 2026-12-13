@@ -1,0 +1,35 @@
+name: Publish to Orca Cloud
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install numpy & run plugin self-test
+        run: |
+          pip install numpy
+          python3 orca_flexi_bobblehead_studio_any.py
+      - name: Publish release to Orca Cloud (OIDC)
+        env:
+          ORCA_CLOUD_PUBLISH_URL: ${{ vars.ORCA_CLOUD_PUBLISH_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ORCA_CLOUD_PUBLISH_URL:-}" ]; then
+            echo "Error: Set repository variable ORCA_CLOUD_PUBLISH_URL from Orca Cloud -> GitHub Publishing (OIDC)."
+            exit 1
+          fi
+          OIDC_TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN"             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orca-cloud" | python3 -c "import sys,json; print(json.load(sys.stdin)['value'])")
+          curl -fsSL -X POST "$ORCA_CLOUD_PUBLISH_URL"             -H "Authorization: Bearer $OIDC_TOKEN"             -F "file=@orca_flexi_bobblehead_studio_any.py"             -F "tag=${GITHUB_REF_NAME}"
