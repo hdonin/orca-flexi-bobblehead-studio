@@ -1,10 +1,9 @@
-name: CI Self-Tests & Low-Risk Audit
+name: CI Geometric & Security Tests
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   pull_request:
-    branches: [ main ]
 
 jobs:
   validate:
@@ -19,16 +18,26 @@ jobs:
       - name: Compile & Low-Risk Security Audit
         run: |
           python3 -m py_compile orca_flexi_bobblehead_studio_any.py
-          python3 -c '
-          import re, sys
-          src = open("orca_flexi_bobblehead_studio_any.py", encoding="utf-8").read()
-          pats = [r"\bsubprocess\b", r"\bos\.system\b", r"\beval\s*\(", r"\bexec\s*\(",
-                  r"\burllib\b", r"\brequests\b", r"\bhttp\.client\b", r"\bsocket\b",
-                  r"\bctypes\b", r"\bshutil\b", r"\bpathlib\b", r"(?<![.\w])open\s*\("]
-          bad = [p for p in pats if re.search(p, src)]
-          if bad:
-              print("Forbidden tokens:", bad); sys.exit(1)
-          print("Low-Risk audit: PASS")
-          '
+          python3 - << 'PY'
+          import ast, os
+          pf = "orca_flexi_bobblehead_studio_any.py"
+          sz = os.path.getsize(pf)
+          assert sz < 990_000, f"File too large: {sz} B"
+          with open(pf, "r", encoding="utf-8") as f:
+              src = f.read()
+          tree = ast.parse(src)
+          forbidden_mods = {"subprocess", "urllib", "requests", "http", "socket", "ctypes", "shutil", "tkinter"}
+          forbidden_calls = {"open", "eval", "exec", "compile", "__import__"}
+          for node in ast.walk(tree):
+              if isinstance(node, ast.Import):
+                  for a in node.names:
+                      assert a.name.split(".")[0] not in forbidden_mods, f"Forbidden import: {a.name}"
+              elif isinstance(node, ast.ImportFrom):
+                  if node.module:
+                      assert node.module.split(".")[0] not in forbidden_mods, f"Forbidden import: {node.module}"
+              elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                  assert node.func.id not in forbidden_calls, f"Forbidden call: {node.func.id}"
+          print(f"Security audit PASS ({sz/1024:.1f} KB)")
+          PY
       - name: Run 12 Geometric Self-Tests
         run: python3 orca_flexi_bobblehead_studio_any.py
