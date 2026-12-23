@@ -1,26 +1,24 @@
-# Orca Cloud Listing Metadata
+# Orca Flexi & Bobblehead Studio
 
-- **Plugin Name:** Orca Flexi & Bobblehead Studio
-- **Version:** `1.1.0`
-- **Author:** Henrique Donin (`@sevenlabs3d`)
-- **Plugin File:** `orca_flexi_bobblehead_studio_any.py`
-- **Risk Level:** Low-Risk (100% offline, zero network/subprocess/eval/exec/bare `open`)
-- **Dependencies (PEP 723):** `numpy`, `manifold3d`, `rectpack`
-- **Tags:** `flexi`, `bobblehead`, `articulated`, `print-in-place`, `csg`, `manifold3d`, `3mf`, `stl`, `toys`, `sevenlabs3d`
+Turn any `.STL` or `.3MF` model (or 4 built-in starter models) into **Print-in-Place Articulated Flexi toys** or **ready-to-print Bobbleheads** directly inside OrcaSlicer — 100% offline with watertight geometry and zero open edges.
 
-## Short Description (284 / 350 chars)
-```text
-100% offline 3D CSG studio powered by manifold3d: turn any STL/3MF into 3-axis (X/Y/Vertical Z) articulated Print-in-Place Flexi toys with per-cut joint styles & floating-island alerts, or split figures into Bobbleheads with printable S-springs, helical coils, or metal spring mounts.
-```
+## What You Can Build
 
-## GitHub OIDC Publishing Checklist
-1. Create repository `hdonin/orca-flexi-bobblehead-studio` on GitHub and push all files from this ZIP.
-2. Register the plugin on Orca Cloud and copy the OIDC Publish URL.
-3. In GitHub **Settings -> Secrets and variables -> Actions -> Variables**, add repository variable `ORCA_CLOUD_PUBLISH_URL`.
-4. Tag and push `v1.1.0`:
-   ```bash
-   git tag v1.1.0 && git push origin v1.1.0
-   ```
+### Auto-Flexi Slicer (X, Y & Vertical Z)
+- Slice models horizontally (**X / Y**) or standing vertically (**Z**) with draggable cut planes in an interactive 3D preview.
+- Mix **4 joint styles per cut**: `Pin-in-Slot`, `Chain-Link`, `Ball-in-Socket`, or `Split Only`.
+- Adaptive hinge sizing keeps articulated loops solid and properly spaced even on tapered tails and curved bodies.
+- Built-in floating-island detector warns before export if a cut crosses disconnected parts like hanging arms or ears.
+
+### STL / 3MF to Bobblehead Maker
+- Split any figure at a custom neck height and tilt angle, and scale the head (`1.00x`–`1.50x`) independently.
+- Choose from **3 spring systems**: flat-printed **Compliant S-Spring** (with matching anti-rotation square neck sockets), **Helical Coil Spring**, or **Metal Spring** cylindrical sockets.
+- Automatically centers sockets on the neck cut face and nests all parts cleanly on your build plate.
+
+## Highlights
+- **100% Offline & Low-Risk:** Runs locally inside OrcaSlicer with zero network calls or external tools.
+- **Light & Dark Theme + 7 Languages:** Matches OrcaSlicer's Light/Dark theme automatically (with a manual `☀️/🌙` toggle) and supports English, Português, Español, Deutsch, Français, 中文, and 日本語.
+- **Ready-to-Slice `.3MF` Export:** Exports watertight `.3MF` files centered on your active build plate with clean part names while keeping your printer, filament, and print presets untouched.
 
 ---
 
