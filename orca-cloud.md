@@ -1,7 +1,7 @@
 # Orca Cloud Listing Metadata
 
 - **Plugin Name:** Orca Flexi & Bobblehead Studio
-- **Version:** `1.0.0`
+- **Version:** `1.1.0`
 - **Author:** Henrique Donin (`@sevenlabs3d`)
 - **Plugin File:** `orca_flexi_bobblehead_studio_any.py`
 - **Risk Level:** Low-Risk (100% offline, zero network/subprocess/eval/exec/bare `open`)
@@ -17,7 +17,11 @@
 1. Create repository `hdonin/orca-flexi-bobblehead-studio` on GitHub and push all files from this ZIP.
 2. Register the plugin on Orca Cloud and copy the OIDC Publish URL.
 3. In GitHub **Settings -> Secrets and variables -> Actions -> Variables**, add repository variable `ORCA_CLOUD_PUBLISH_URL`.
-4. Tag and push `v1.0.0`:
+4. Tag and push `v1.1.0`:
    ```bash
-   git tag v1.0.0 && git push origin v1.0.0
+   git tag v1.1.0 && git push origin v1.1.0
    ```
+
+---
+
+Free & open-source (MIT) — if this plugin saved you time, you can support future updates on [Ko-fi](https://ko-fi.com/sevenlabs3d) ☕

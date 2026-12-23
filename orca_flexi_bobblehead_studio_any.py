@@ -5,10 +5,10 @@
 # name = "Orca Flexi & Bobblehead Studio"
 # description = "100% offline 3D CSG studio powered by manifold3d, numpy & rectpack: turn any STL/3MF (or built-in starters) into Print-in-Place Articulated Flexi toys with hinged cuts, or split any figure into a Bobblehead with scaled head, spring cavities, compliant S-spring, helical coil spring, or metal spring sockets."
 # author = "sevenlabs3d"
-# version = "1.0.0"
+# version = "1.1.0"
 # ///
 """
-Orca Flexi & Bobblehead Studio — v1.0.0 (by sevenlabs3d)
+Orca Flexi & Bobblehead Studio — v1.1.0 (by sevenlabs3d)
 
 100% Offline 3D CSG Articulated Print-in-Place Flexi Slicer & STL-to-Bobblehead Maker
 for OrcaSlicer 2.5+. Powered by manifold3d + NumPy + rectpack.
@@ -23,6 +23,9 @@ import math
 import struct
 import time
 import xml.etree.ElementTree as ET
+import copy  # noqa: F401 (preload for audit-hook-free runtime)
+import encodings.cp437  # noqa: F401 (preload for audit-hook-free ZIP/3MF)
+import xml.etree.ElementTree  # noqa: F401 (preload for audit-hook-free XML)
 import zipfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -43,7 +46,7 @@ try:
 except ImportError:
     _rp_new_packer = None  # type: ignore
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 PLUGIN_NAME = "Orca Flexi & Bobblehead Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 MAX_POLY_WARN = 250_000
@@ -475,7 +478,7 @@ class MeshIO:
         return mesh, info
 
     @staticmethod
-    def export_binary_stl(mesh: MeshData, header_label: str = "Orca Flexi & Bobblehead Studio v1.0.0") -> bytes:
+    def export_binary_stl(mesh: MeshData, header_label: str = "Orca Flexi & Bobblehead Studio v1.1.0") -> bytes:
         hdr = header_label.encode("ascii", errors="ignore")[:80].ljust(80, b"\x00")
         n = len(mesh.tris)
         if n == 0:
@@ -497,12 +500,43 @@ class MeshIO:
         return hdr + struct.pack("<I", n) + buf.tobytes()
 
     @staticmethod
+    def _live_bed_center() -> Optional[Tuple[float, float]]:
+        """Read active OrcaSlicer build-plate center from printable_area if available."""
+        if not orca or not hasattr(orca, "host") or not hasattr(orca.host, "preset_bundle"):
+            return None
+        try:
+            bundle = orca.host.preset_bundle()
+            if not bundle or not hasattr(bundle, "full_config_value"):
+                return None
+            pa = bundle.full_config_value("printable_area")
+            pts: List[Tuple[float, float]] = []
+            if isinstance(pa, (list, tuple)):
+                for item in pa:
+                    s = str(item).strip()
+                    if "x" in s.lower():
+                        xs, ys = s.lower().split("x", 1)
+                        pts.append((float(xs), float(ys)))
+            elif isinstance(pa, str) and "x" in pa.lower():
+                for tok in pa.replace(";", ",").split(","):
+                    tok = tok.strip()
+                    if "x" in tok.lower():
+                        xs, ys = tok.lower().split("x", 1)
+                        pts.append((float(xs), float(ys)))
+            if pts:
+                xs_all = [pt[0] for pt in pts]
+                ys_all = [pt[1] for pt in pts]
+                return ((min(xs_all) + max(xs_all)) * 0.5, (min(ys_all) + max(ys_all)) * 0.5)
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
     def export_3mf(
         named_parts: Sequence[Tuple[str, MeshData, Tuple[float, float, float]]],
         title: str = "FlexiBobblehead",
         as_assembly: bool = False,
     ) -> bytes:
-        """Export multi-object watertight .3MF (as_assembly=True wraps PIP parts in one 3MF component assembly so OrcaSlicer loads stacked Z-cuts with zero popups)."""
+        """Export multi-object watertight .3MF with Metadata/model_settings.config and live build-plate centering."""
         lines: List[str] = [
             '<?xml version="1.0" encoding="UTF-8"?>',
             '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">',
@@ -510,12 +544,21 @@ class MeshIO:
             f'  <metadata name="Application">{(PLUGIN_NAME + " v" + PLUGIN_VERSION + " by " + PLUGIN_AUTHOR).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}</metadata>',
             "  <resources>",
         ]
-        build_refs: List[Tuple[int, float, float, float]] = []
+        build_refs: List[Tuple[int, str, float, float, float]] = []
+        min_xs: List[float] = []
+        max_xs: List[float] = []
+        min_ys: List[float] = []
+        max_ys: List[float] = []
         oid = 1
         for pname, mesh, (ox, oy, oz) in named_parts:
             if mesh is None or mesh.is_empty():
                 continue
             safe_name = "".join(c if c.isalnum() or c in "_- " else "_" for c in str(pname))[:64] or f"Part_{oid}"
+            bmin, bmax = mesh.bounds()
+            min_xs.append(float(bmin[0]) + ox)
+            max_xs.append(float(bmax[0]) + ox)
+            min_ys.append(float(bmin[1]) + oy)
+            max_ys.append(float(bmax[1]) + oy)
             lines.append(f'    <object id="{oid}" name="{safe_name}" type="model">')
             lines.append("      <mesh>")
             lines.append("        <vertices>")
@@ -523,40 +566,70 @@ class MeshIO:
                 lines.append(f'          <vertex x="{vx:.4f}" y="{vy:.4f}" z="{vz:.4f}"/>')
             lines.append("        </vertices>")
             lines.append("        <triangles>")
-            for a, b, c in mesh.tris.tolist():
+            _mv = np.asarray(mesh.verts, dtype=np.float64)
+            _mt = np.asarray(mesh.tris, dtype=np.int64)
+            if len(_mt) and float(np.sum(np.einsum("ij,ij->i", _mv[_mt[:, 0]], np.cross(_mv[_mt[:, 1]], _mv[_mt[:, 2]])))) < 0.0:
+                _mt = _mt[:, [0, 2, 1]]
+            for a, b, c in _mt.tolist():
                 lines.append(f'          <triangle v1="{a}" v2="{b}" v3="{c}"/>')
             lines.append("        </triangles>")
             lines.append("      </mesh>")
             lines.append("    </object>")
-            build_refs.append((oid, ox, oy, oz))
+            build_refs.append((oid, safe_name, ox, oy, oz))
             oid += 1
+
+        bed_center = MeshIO._live_bed_center()
+        dx_bed, dy_bed = 0.0, 0.0
+        if bed_center is not None and min_xs:
+            mid_x = (min(min_xs) + max(max_xs)) * 0.5
+            mid_y = (min(min_ys) + max(max_ys)) * 0.5
+            dx_bed = bed_center[0] - mid_x
+            dy_bed = bed_center[1] - mid_y
+
+        ms_lines: List[str] = ['<?xml version="1.0" encoding="UTF-8"?>', "<config>"]
         if as_assembly and len(build_refs) > 1:
             asm_id = oid
             safe_title = "".join(c if c.isalnum() or c in "_- " else "_" for c in str(title))[:64] or "FlexiAssembly"
             lines.append(f'    <object id="{asm_id}" name="{safe_title}" type="model">')
             lines.append("      <components>")
-            for cid, ox, oy, oz in build_refs:
+            for cid, _sname, ox, oy, oz in build_refs:
                 lines.append(f'        <component objectid="{cid}" transform="1 0 0 0 1 0 0 0 1 {ox:.4f} {oy:.4f} {oz:.4f}"/>')
             lines.append("      </components>")
             lines.append("    </object>")
             lines.append("  </resources>")
             lines.append("  <build>")
-            lines.append(f'    <item objectid="{asm_id}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>')
+            lines.append(f'    <item objectid="{asm_id}" transform="1 0 0 0 1 0 0 0 1 {dx_bed:.4f} {dy_bed:.4f} 0"/>')
             lines.append("  </build>")
+            ms_lines.append(f'  <object id="{asm_id}">')
+            ms_lines.append(f'    <metadata key="name" value="{safe_title}"/>')
+            ms_lines.append('    <metadata key="extruder" value="1"/>')
+            for cid, sname, _ox, _oy, _oz in build_refs:
+                ms_lines.append(f'    <part id="{cid}" subtype="normal_part">')
+                ms_lines.append(f'      <metadata key="name" value="{sname}"/>')
+                ms_lines.append('      <metadata key="extruder" value="1"/>')
+                ms_lines.append("    </part>")
+            ms_lines.append("  </object>")
         else:
             lines.append("  </resources>")
             lines.append("  <build>")
-            for cid, ox, oy, oz in build_refs:
-                lines.append(f'    <item objectid="{cid}" transform="1 0 0 0 1 0 0 0 1 {ox:.4f} {oy:.4f} {oz:.4f}"/>')
+            for cid, sname, ox, oy, oz in build_refs:
+                lines.append(f'    <item objectid="{cid}" transform="1 0 0 0 1 0 0 0 1 {ox + dx_bed:.4f} {oy + dy_bed:.4f} {oz:.4f}"/>')
+                ms_lines.append(f'  <object id="{cid}">')
+                ms_lines.append(f'    <metadata key="name" value="{sname}"/>')
+                ms_lines.append('    <metadata key="extruder" value="1"/>')
+                ms_lines.append("  </object>")
             lines.append("  </build>")
         lines.append("</model>")
+        ms_lines.append("</config>")
         model_xml = "\n".join(lines).encode("utf-8")
+        ms_xml = "\n".join(ms_lines).encode("utf-8")
 
         content_types = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
             '  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
             '  <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>\n'
+            '  <Default Extension="config" ContentType="text/xml"/>\n'
             "</Types>\n"
         ).encode("utf-8")
         rels = (
@@ -571,6 +644,7 @@ class MeshIO:
             zf.writestr("[Content_Types].xml", content_types)
             zf.writestr("_rels/.rels", rels)
             zf.writestr("3D/3dmodel.model", model_xml)
+            zf.writestr("Metadata/model_settings.config", ms_xml)
         return out.getvalue()
 
 
@@ -1165,16 +1239,21 @@ class FlexiBobbleheadEngine:
             o2_mid = 0.5 * (o2_lo + o2_hi)
             min_dim = min(loc_w, loc_h)
 
-            loc_pin_r = max(0.80, min(pin_r, loc_h * 0.17, loc_w * 0.14))
-            loc_pin_span = max(1.5, min(6.5 + clr + 1.0, loc_w * 0.38))
-            loc_slot_half = max(0.95, min(loc_pin_span - 0.85, loc_w * 0.25))
-            loc_arm_half = max(0.65, min(loc_slot_half - clr, loc_slot_half * 0.76))
-            loc_hook_thick = max(1.3, min(max(1.9, loc_pin_r * 1.12), loc_h * 0.34))
+            # Guaranteed unbroken solid eyelet/loop around (pin_r + clr) with >= 0.95 mm wall on all sides
+            outer_wall = 0.75 if loc_h >= 8.0 else 0.45
+            avail_h = max(3.2, loc_h - 2.0 * outer_wall - 4.0 * clr)
+            loc_pin_r = max(0.80, min(pin_r, avail_h / 3.3, loc_w * 0.14))
+            loc_ring_wall = max(0.95, min(max(1.25, loc_pin_r * 0.68), max(0.95, (avail_h - 2.0 * loc_pin_r) * 0.5)))
+            loc_hook_thick = 2.0 * (loc_pin_r + clr + loc_ring_wall)
+            loc_pin_span = max(2.2, min(6.5 + clr + 1.2, loc_w * 0.40))
+            loc_slot_half = max(1.05, min(loc_pin_span - 1.1, loc_w * 0.25))
+            loc_arm_half = max(0.70, min(loc_slot_half - clr, loc_slot_half * 0.76))
 
+            slot_w_half = loc_hook_thick * 0.5 + clr
             if ax in (0, 1):
-                z_min_s = o2_lo + loc_pin_r + clr + 0.70
-                z_max_s = max(z_min_s, o2_hi - loc_pin_r - clr - 0.70)
-                o2_target = max(z_min_s, min(z_max_s, o2_lo + min(loc_h * 0.44, 9.0)))
+                z_min_s = o2_lo + slot_w_half + outer_wall
+                z_max_s = max(z_min_s, o2_hi - slot_w_half - outer_wall)
+                o2_target = max(z_min_s, min(z_max_s, o2_lo + min(loc_h * 0.48, 9.0)))
             else:
                 o2_target = o2_mid
 
@@ -1185,6 +1264,7 @@ class FlexiBobbleheadEngine:
                 "style": st, "o1_mid": o1_mid, "o2_mid": o2_target,
                 "o1_lo": o1_lo, "o1_hi": o1_hi, "o2_lo": o2_lo, "o2_hi": o2_hi,
                 "loc_w": loc_w, "loc_h": loc_h, "pin_r": loc_pin_r,
+                "ring_wall": loc_ring_wall,
                 "pin_span": loc_pin_span, "slot_half": loc_slot_half,
                 "arm_half": loc_arm_half, "hook_thick": loc_hook_thick, "warn": warn,
             }
@@ -1226,13 +1306,15 @@ class FlexiBobbleheadEngine:
                 vm, wm = sp["o1_mid"], sp["o2_mid"]
                 if st in ("pin_slot", "chain_link"):
                     sh, ps = sp["slot_half"], sp["pin_span"]
-                    w_lo = max(sp["o2_lo"] + 0.45, wm - pr - clr - 1.0)
-                    w_hi = min(sp["o2_hi"] - 0.45, wm + pr + clr + 1.0)
-                    if w_hi <= w_lo + 0.8:
-                        w_lo, w_hi = wm - pr - clr - 0.6, wm + pr + clr + 0.6
+                    ht, rw = sp["hook_thick"], sp["ring_wall"]
+                    slot_w_half = ht * 0.5 + clr
+                    w_lo = wm - slot_w_half
+                    w_hi = wm + slot_w_half
                     pin_u = c_prev + 0.5 * gap + pr + clr + 0.5
+                    arm_u_max = pin_u + pr + clr + rw + (0.45 if st == "chain_link" else 0.0)
+                    slot_u_max = arm_u_max + clr + 0.55
                     slot_cut = _axis_box(
-                        c_prev + 0.5 * gap - 0.5, c_prev + 0.5 * gap + pr * 2.3 + clr + 0.9,
+                        c_prev + 0.5 * gap - 0.5, slot_u_max,
                         vm - sh, vm + sh, w_lo, w_hi,
                     )
                     cur = CSGEngine.boolean_sub(cur, slot_cut)
@@ -1257,11 +1339,11 @@ class FlexiBobbleheadEngine:
                 pr = sp["pin_r"]
                 vm, wm = sp["o1_mid"], sp["o2_mid"]
                 if st in ("pin_slot", "chain_link"):
-                    ah, ht = sp["arm_half"], sp["hook_thick"]
-                    loop_len = gap + pr * 2.2 + clr * 2.0 + (1.0 if st == "chain_link" else 0.5)
+                    ah, ht, rw = sp["arm_half"], sp["hook_thick"], sp["ring_wall"]
                     pin_u = c_next + 0.5 * gap + pr + clr + 0.5
+                    arm_u_max = pin_u + pr + clr + rw + (0.45 if st == "chain_link" else 0.0)
                     arm = _axis_box(
-                        c_next - 0.5 * gap - 1.4, c_next - 0.5 * gap + loop_len,
+                        c_next - 0.5 * gap - 1.6, arm_u_max,
                         vm - ah, vm + ah, wm - ht * 0.5, wm + ht * 0.5,
                     )
                     hole = _axis_pin(pin_u, vm - ah - 0.8, vm + ah + 0.8, wm, pr + clr)
@@ -1325,18 +1407,43 @@ class FlexiBobbleheadEngine:
         nw = max(2, min(7, int(waves)))
         amp = max(6.0, pd * 0.65)
 
-        pts: List[Tuple[float, float, float]] = [(0.0, 0.0, w * 0.5)]
-        step_x = sl / float(nw * 2)
-        for i in range(1, nw * 2):
-            sx = pl + i * step_x
-            sy = amp if (i % 2 == 1) else -amp
-            pts.append((sx, sy, w * 0.5))
-        pts.append((pl + sl + pl, 0.0, w * 0.5))
+        # Clean flat-printed serpentine compliant flexure (crisp open air gaps, zero self-overlap)
+        nw = max(2, min(4, int(waves)))
+        bt = max(1.3, min(2.2, float(blade_mm)))
+        sl = max(sl, float(nw * 2) * (bt + 2.6))
+        amp = max(6.5, pd * 0.72)
+        half_bt = bt * 0.5
+        parts_s: List[MeshData] = [
+            Primitives.box(0.0, -pd * 0.5, 0.0, pl, pd * 0.5, w),
+            Primitives.box(pl + sl, -pd * 0.5, 0.0, pl + sl + pl, pd * 0.5, w),
+        ]
+        n_segs = nw * 2
+        pitch = sl / float(n_segs)
+        # Entry stem from plug_a to first wave x
+        x_prev = pl
+        y_prev = 0.0
+        for i in range(n_segs):
+            x_bar = pl + (i + 0.5) * pitch
+            y_next = amp if (i % 2 == 0) else -amp
+            # Horizontal connector at y_prev from x_prev to x_bar
+            x0_h, x1_h = min(x_prev, x_bar) - half_bt, max(x_prev, x_bar) + half_bt
+            parts_s.append(Primitives.box(x0_h, y_prev - half_bt, 0.0, x1_h, y_prev + half_bt, w))
+            # Vertical flexure leaf at x_bar from y_prev to y_next
+            y0_v, y1_v = min(y_prev, y_next) - half_bt, max(y_prev, y_next) + half_bt
+            parts_s.append(Primitives.box(x_bar - half_bt, y0_v, 0.0, x_bar + half_bt, y1_v, w))
+            x_prev = x_bar
+            y_prev = y_next
+        # Final return to y=0 and into plug_b
+        x_end = pl + sl
+        parts_s.append(Primitives.box(x_prev - half_bt, y_prev - half_bt, 0.0, x_end + 0.6, y_prev + half_bt, w))
+        y0_f, y1_f = min(0.0, y_prev) - half_bt, max(0.0, y_prev) + half_bt
+        parts_s.append(Primitives.box(x_end - bt, y0_f, 0.0, x_end + 0.6, y1_f, w))
+        parts_s.append(Primitives.box(pl - 0.6, -half_bt, 0.0, pl + half_bt, half_bt, w))
 
-        coil = Primitives.swept_tube(pts, rx=bt * 0.55, rz=w * 0.48, segs=10)
-        plug_a = Primitives.box(0.0, -pd * 0.42, 0.0, pl + 1.0, pd * 0.42, w)
-        plug_b = Primitives.box(pl + sl - 1.0, -pd * 0.42, 0.0, pl + sl + pl, pd * 0.42, w)
-        return CSGEngine.boolean_union(CSGEngine.boolean_union(coil, plug_a), plug_b).drop_to_bed(center_xy=True)
+        res = parts_s[0]
+        for pm in parts_s[1:]:
+            res = CSGEngine.boolean_union(res, pm)
+        return res.drop_to_bed(center_xy=True)
 
     @staticmethod
     def build_helical_bobble_spring(
@@ -1412,21 +1519,45 @@ class FlexiBobbleheadEngine:
         head_scaled = head_raw.scale_about_center(h_scale, h_scale, h_scale).drop_to_bed(center_xy=True)
         body_clean = body_raw.drop_to_bed(center_xy=True)
 
-        # Cut spring cavity into top of Body and bottom of Head
+        st = str(spring_type or "compliant_s").lower()
+
+        # Cut matching spring cavity into top of Body and bottom of Head:
+        # - compliant_s: anti-rotation SQUARE sockets matching the flat-printed square S-spring plugs
+        # - helical_coil / metal_socket: ROUND cylindrical sockets matching cylindrical springs
         b_mn, b_mx = body_clean.bounds()
-        b_cx = 0.5 * float(b_mn[0] + b_mx[0])
-        b_cy = 0.5 * float(b_mn[1] + b_mx[1])
-        body_cutter = Primitives.cylinder_z(
-            b_cx, b_cy, max(2.0, float(b_mx[2]) - sock_depth), float(b_mx[2]) + 2.0, r_sock, r_sock, segs=32,
-        )
-        body_final = CSGEngine.boolean_sub(body_clean, body_cutter).drop_to_bed(center_xy=True)
+        b_top_mask = body_clean.verts[:, 2] >= float(b_mx[2]) - 1.2
+        if int(np.count_nonzero(b_top_mask)) >= 6:
+            bt_v = body_clean.verts[b_top_mask]
+            b_cx = 0.5 * float(bt_v[:, 0].min() + bt_v[:, 0].max())
+            b_cy = 0.5 * float(bt_v[:, 1].min() + bt_v[:, 1].max())
+        else:
+            b_cx = 0.5 * float(b_mn[0] + b_mx[0])
+            b_cy = 0.5 * float(b_mn[1] + b_mx[1])
+        b_z0 = max(2.0, float(b_mx[2]) - sock_depth)
+        b_z1 = float(b_mx[2]) + 2.0
 
         h_mn, h_mx = head_scaled.bounds()
-        h_cx = 0.5 * float(h_mn[0] + h_mx[0])
-        h_cy = 0.5 * float(h_mn[1] + h_mx[1])
-        head_cutter = Primitives.cylinder_z(
-            h_cx, h_cy, -1.0, min(float(h_mx[2]) - 3.0, sock_depth), r_sock, r_sock, segs=32,
-        )
+        h_bot_mask = head_scaled.verts[:, 2] <= float(h_mn[2]) + 1.2
+        if int(np.count_nonzero(h_bot_mask)) >= 6:
+            hb_v = head_scaled.verts[h_bot_mask]
+            h_cx = 0.5 * float(hb_v[:, 0].min() + hb_v[:, 0].max())
+            h_cy = 0.5 * float(hb_v[:, 1].min() + hb_v[:, 1].max())
+        else:
+            h_cx = 0.5 * float(h_mn[0] + h_mx[0])
+            h_cy = 0.5 * float(h_mn[1] + h_mx[1])
+        h_z0 = -1.0
+        h_z1 = min(float(h_mx[2]) - 3.0, sock_depth)
+
+        sq_side = max(5.0, min(16.0, sock_d))
+        if st == "compliant_s":
+            sq_half = 0.5 * sq_side + clr
+            body_cutter = Primitives.box(b_cx - sq_half, b_cy - sq_half, b_z0, b_cx + sq_half, b_cy + sq_half, b_z1)
+            head_cutter = Primitives.box(h_cx - sq_half, h_cy - sq_half, h_z0, h_cx + sq_half, h_cy + sq_half, h_z1)
+        else:
+            body_cutter = Primitives.cylinder_z(b_cx, b_cy, b_z0, b_z1, r_sock, r_sock, segs=32)
+            head_cutter = Primitives.cylinder_z(h_cx, h_cy, h_z0, h_z1, r_sock, r_sock, segs=32)
+
+        body_final = CSGEngine.boolean_sub(body_clean, body_cutter).drop_to_bed(center_xy=True)
         head_final = CSGEngine.boolean_sub(head_scaled, head_cutter).drop_to_bed(center_xy=True)
 
         raw_parts: List[Tuple[str, MeshData]] = [
@@ -1434,13 +1565,16 @@ class FlexiBobbleheadEngine:
             (f"Bobblehead_Head_{h_scale:.2f}x", head_final),
         ]
 
-        st = str(spring_type or "compliant_s").lower()
         if st == "compliant_s":
+            # Exact square plug (sock_d x sock_d) fits inside (sock_d + 2*clr) square socket with exact `clr` per side
+            plug_side = sq_side
             spr = FlexiBobbleheadEngine.build_compliant_s_spring(
-                plug_dia_mm=max(5.0, sock_d - 0.3),
-                plug_len_mm=max(6.0, sock_depth - 1.2),
-                spring_len_mm=24.0,
-                width_mm=min(10.0, sock_d * 0.78),
+                plug_dia_mm=plug_side,
+                plug_len_mm=max(6.0, sock_depth - 1.0),
+                spring_len_mm=max(24.0, plug_side * 2.2),
+                width_mm=plug_side,
+                blade_mm=1.6,
+                waves=3,
             )
             raw_parts.append(("Bobblehead_Compliant_S_Spring", spr))
         elif st == "helical_coil":
@@ -1551,6 +1685,28 @@ input[type=range]{width:100%;accent-color:var(--pri)}
 .status.err{border-color:rgba(239,68,68,.5);color:#fca5a5;background:rgba(239,68,68,.10)}
 .sec{display:none}.sec.active{display:block}
 .est-bar{display:flex;justify-content:space-between;align-items:center;padding:6px 9px;border-radius:7px;background:rgba(15,23,42,.75);border:1px solid var(--border);font-size:11px;margin-top:6px}
+html[data-theme="light"]{--bg:#f1f5f9;--card:#ffffff;--card2:#f8fafc;--border:#cbd5e1;--fg:#0f172a;--muted:#475569;--pri:#0284c7;--pri2:#0369a1;color-scheme:light}
+html[data-theme="light"],html[data-theme="light"] body{background:var(--bg) !important;color:var(--fg) !important;color-scheme:light}
+html[data-theme="light"] .card{box-shadow:0 1px 3px rgba(15,23,42,.06)}
+html[data-theme="light"] .badge{background:rgba(2,132,199,.10);color:#0369a1;border-color:rgba(2,132,199,.28)}
+html[data-theme="light"] .btn-xs.active{background:#0284c7;border-color:#0284c7;color:#fff}
+html[data-theme="light"] .dropzone{background:#f8fafc;border-color:#94a3b8}
+html[data-theme="light"] .dropzone:hover,html[data-theme="light"] .dropzone.drag{background:rgba(2,132,199,.07);border-color:#0284c7}
+html[data-theme="light"] input[type=number],html[data-theme="light"] input[type=text],html[data-theme="light"] select{background:#ffffff;color:#0f172a;border-color:#cbd5e1;color-scheme:light}
+html[data-theme="light"] .cut-row{background:#f8fafc;border-color:#cbd5e1}
+html[data-theme="light"] .cut-row.sel{background:rgba(2,132,199,.09);border-color:#0284c7}
+html[data-theme="light"] .q-ok{background:rgba(16,185,129,.12);color:#047857;border-color:rgba(16,185,129,.35)}
+html[data-theme="light"] .q-thin{background:rgba(245,158,11,.14);color:#b45309;border-color:rgba(245,158,11,.40)}
+html[data-theme="light"] .q-bad{background:rgba(239,68,68,.12);color:#b91c1c;border-color:rgba(239,68,68,.40)}
+html[data-theme="light"] .advisor.ok{background:rgba(16,185,129,.10);color:#047857;border-color:rgba(16,185,129,.35)}
+html[data-theme="light"] .advisor.warn{background:rgba(245,158,11,.12);color:#b45309;border-color:rgba(245,158,11,.42)}
+html[data-theme="light"] .advisor.err{background:rgba(239,68,68,.10);color:#b91c1c;border-color:rgba(239,68,68,.40)}
+html[data-theme="light"] .btn-sec{background:#f8fafc;color:#0f172a;border-color:#cbd5e1}
+html[data-theme="light"] .status{background:#f8fafc;border-color:#cbd5e1;color:#475569}
+html[data-theme="light"] .status.ok{background:rgba(16,185,129,.10);color:#047857;border-color:rgba(16,185,129,.40)}
+html[data-theme="light"] .status.warn{background:rgba(245,158,11,.12);color:#b45309;border-color:rgba(245,158,11,.45)}
+html[data-theme="light"] .status.err{background:rgba(239,68,68,.10);color:#b91c1c;border-color:rgba(239,68,68,.45)}
+html[data-theme="light"] .est-bar{background:#f8fafc;border-color:#cbd5e1;color:#0f172a}
 </style>
 </head>
 <body>
@@ -1563,6 +1719,7 @@ input[type=range]{width:100%;accent-color:var(--pri)}
     <div class="top-actions">
       <button class="btn-xs" id="btnSavePreset">Save</button>
       <button class="btn-xs" id="btnLoadPreset">Load</button>
+      <button class="btn-xs" id="btnTheme" title="Toggle Light / Dark Theme">☀️</button>
       <select id="langSel" style="width:auto;padding:4px 7px;font-size:11px">
         <option value="en">EN</option><option value="pt">PT</option><option value="es">ES</option>
         <option value="de">DE</option><option value="fr">FR</option><option value="zh">ZH</option><option value="ja">JA</option>
@@ -2418,6 +2575,33 @@ if (window.orca && typeof window.orca.onMessage === "function") window.orca.onMe
 window.addEventListener("resize", drawViewport);
 if (typeof ResizeObserver !== "undefined") new ResizeObserver(() => drawViewport()).observe(pcv);
 
+(function initTheme() {
+  const mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
+  const saved = (() => { try { return localStorage.getItem("orca_flexi_theme"); } catch(e) { return null; } })();
+  function applyTheme(t) {
+    document.documentElement.setAttribute("data-theme", t);
+    const btn = document.getElementById("btnTheme");
+    if (btn) btn.textContent = (t === "light") ? "🌙" : "☀️";
+  }
+  applyTheme(saved || (mq && mq.matches ? "light" : "dark"));
+  if (mq && mq.addEventListener) {
+    mq.addEventListener("change", e => {
+      let s = null;
+      try { s = localStorage.getItem("orca_flexi_theme"); } catch(_) {}
+      if (!s) applyTheme(e.matches ? "light" : "dark");
+    });
+  }
+  const btn = document.getElementById("btnTheme");
+  if (btn) btn.addEventListener("click", () => {
+    const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
+    try { localStorage.setItem("orca_flexi_theme", next); } catch(_) {}
+    applyTheme(next);
+  });
+})();
+if (INIT_STATE.default_clearance) {
+  const clrEl = document.getElementById("fx_clr");
+  if (clrEl) clrEl.value = Number(INIT_STATE.default_clearance).toFixed(2);
+}
 document.getElementById("langSel").value = INIT_STATE.ui_language || "en";
 applyLang(INIT_STATE.ui_language || "en");
 distributeCuts(6, "pin_slot");
@@ -2438,6 +2622,16 @@ h1{font-size:14.5px;color:#38bdf8;margin-bottom:4px}
 label{display:block;font-size:11px;font-weight:600;color:#cbd5e1;margin-bottom:4px}
 select,input{width:100%;padding:6px 8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#f1f5f9;font-size:12px}
 .note{margin-top:10px;font-size:11px;color:#94a3b8;background:#0f172a;border:1px solid #1e293b;border-radius:7px;padding:8px}
+
+@media (prefers-color-scheme: light) {
+  html, body { background: #f1f5f9 !important; color: #0f172a !important; color-scheme: light; }
+  .card { background: #ffffff !important; border-color: #cbd5e1 !important; color: #0f172a !important; }
+  h1 { color: #0369a1 !important; }
+  .sub, label { color: #475569 !important; }
+  input, select { background: #ffffff !important; color: #0f172a !important; border-color: #cbd5e1 !important; color-scheme: light; }
+  .note { background: #f8fafc !important; border-color: #cbd5e1 !important; color: #475569 !important; }
+}
+
 </style></head>
 <body>
 <div class="card">
@@ -2480,7 +2674,27 @@ document.getElementById("cfg_clr").addEventListener("change", saveCfg);
 # =============================================================================
 # 6. Controller, OrcaSlicer 2.5+ Capabilities & Self-Test
 # =============================================================================
-_DEFAULT_CFG: Dict[str, Any] = {"ui_language": "en", "default_clearance": 0.35}
+_DEFAULT_CFG: Dict[str, Any] = {"ui_language": "", "default_clearance": 0.35}
+_SUPPORTED_LANGS = ("en", "pt", "es", "de", "fr", "zh", "ja")
+
+
+def _detect_ui_language() -> str:
+    explicit = str(_DEFAULT_CFG.get("ui_language") or "").strip().lower()[:2]
+    if explicit in _SUPPORTED_LANGS:
+        return explicit
+    if orca:
+        try:
+            raw_lang = ""
+            if hasattr(orca, "host") and hasattr(orca.host, "app_language"):
+                raw_lang = str(orca.host.app_language() or "")
+            elif hasattr(orca, "get_language"):
+                raw_lang = str(orca.get_language() or "")
+            code = raw_lang.strip().lower()[:2]
+            if code in _SUPPORTED_LANGS:
+                return code
+        except Exception:
+            pass
+    return "en"
 
 
 class FlexiBobbleheadController:
@@ -2499,7 +2713,8 @@ class FlexiBobbleheadController:
     def render_html(cls) -> str:
         mesh = cls._ensure_mesh()
         state = {
-            "ui_language": _DEFAULT_CFG.get("ui_language", "en"),
+            "ui_language": _detect_ui_language(),
+            "default_clearance": float(_DEFAULT_CFG.get("default_clearance", 0.35)),
             "preview": mesh.preview_3d_bundle(),
         }
         return (
@@ -2510,10 +2725,12 @@ class FlexiBobbleheadController:
 
     @classmethod
     def render_config_ui(cls) -> str:
+        cfg_eff = dict(_DEFAULT_CFG)
+        cfg_eff["ui_language"] = _detect_ui_language()
         return (
             CONFIG_UI_HTML
             .replace("__PLUGIN_VERSION__", PLUGIN_VERSION)
-            .replace("__INIT_CFG__", json.dumps(_DEFAULT_CFG))
+            .replace("__INIT_CFG__", json.dumps(cfg_eff))
         )
 
     @classmethod

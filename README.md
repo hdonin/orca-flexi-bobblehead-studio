@@ -1,4 +1,4 @@
-# Orca Flexi & Bobblehead Studio v1.0.0
+# Orca Flexi & Bobblehead Studio v1.1.0
 
 **100% offline, strictly Low-Risk 3D CSG studio for OrcaSlicer 2.5+** — built by [SevenLabs 3D](https://github.com/hdonin) (`@sevenlabs3d`).
 
@@ -30,3 +30,7 @@ Powered by `manifold3d`, `numpy`, and `rectpack`, this unified single-file plugi
 
 ## Installation
 Install directly from **Orca Cloud** inside OrcaSlicer 2.5+, or place `orca_flexi_bobblehead_studio_any.py` in your OrcaSlicer plugins directory.
+
+---
+
+Free & open-source (MIT) — if this plugin saved you time, you can support future updates on [Ko-fi](https://ko-fi.com/sevenlabs3d) ☕
