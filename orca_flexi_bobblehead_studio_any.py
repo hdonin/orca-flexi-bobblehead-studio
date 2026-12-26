@@ -1,17 +1,17 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "manifold3d", "rectpack"]
+# dependencies = ["numpy", "manifold3d<4"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Flexi & Bobblehead Studio"
-# description = "100% offline 3D CSG studio powered by manifold3d, numpy & rectpack: turn any STL/3MF (or built-in starters) into Print-in-Place Articulated Flexi toys with hinged cuts, or split any figure into a Bobblehead with scaled head, spring cavities, compliant S-spring, helical coil spring, or metal spring sockets."
+# description = "100% offline 3D CSG studio powered by manifold3d & NumPy: turn any STL/3MF (or built-in starters) into Print-in-Place Articulated Flexi toys with hinged cuts, or split any figure into a Bobblehead with scaled head, spring cavities, compliant S-spring, helical coil spring, or metal spring sockets."
 # author = "sevenlabs3d"
-# version = "1.1.0"
+# version = "1.1.1"
 # ///
 """
-Orca Flexi & Bobblehead Studio — v1.1.0 (by sevenlabs3d)
+Orca Flexi & Bobblehead Studio — v1.1.1 (by sevenlabs3d)
 
 100% Offline 3D CSG Articulated Print-in-Place Flexi Slicer & STL-to-Bobblehead Maker
-for OrcaSlicer 2.5+. Powered by manifold3d + NumPy + rectpack.
+for OrcaSlicer 2.5+. Powered by manifold3d + NumPy.
 Zero network calls, zero external processes, 0 open edges, strictly Low risk.
 """
 from __future__ import annotations
@@ -41,12 +41,125 @@ try:
 except ImportError:
     m3d = None  # type: ignore
 
-try:
-    from rectpack import newPacker as _rp_new_packer  # type: ignore
-except ImportError:
-    _rp_new_packer = None  # type: ignore
 
-PLUGIN_VERSION = "1.1.0"
+class _MaxRectsRect:
+    __slots__ = ("x", "y", "width", "height", "rid")
+    def __init__(self, x: float, y: float, width: float, height: float, rid: Any = None) -> None:
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.rid = rid
+
+
+class _MaxRectsBin:
+    """Pure-Python MaxRects-BSSF 2D bin packer (zero external deps)."""
+    def __init__(self, width: float, height: float, rotation: bool = True) -> None:
+        self.width = float(width)
+        self.height = float(height)
+        self.rotation = bool(rotation)
+        self.free_rects: List[Tuple[float, float, float, float]] = [(0.0, 0.0, self.width, self.height)]
+        self.used_rects: List[_MaxRectsRect] = []
+
+    def _find_pos(self, rw: float, rh: float) -> Optional[Tuple[float, float, float, float, float, float]]:
+        best = None
+        best_short = float("inf")
+        best_long = float("inf")
+        for fx, fy, fw, fh in self.free_rects:
+            if rw <= fw + 1e-6 and rh <= fh + 1e-6:
+                ss = min(abs(fw - rw), abs(fh - rh))
+                ls = max(abs(fw - rw), abs(fh - rh))
+                if ss < best_short or (abs(ss - best_short) <= 1e-6 and ls < best_long):
+                    best_short, best_long = ss, ls
+                    best = (fx, fy, rw, rh, ss, ls)
+            if self.rotation and abs(rw - rh) > 1e-6 and rh <= fw + 1e-6 and rw <= fh + 1e-6:
+                ss = min(abs(fw - rh), abs(fh - rw))
+                ls = max(abs(fw - rh), abs(fh - rw))
+                if ss < best_short or (abs(ss - best_short) <= 1e-6 and ls < best_long):
+                    best_short, best_long = ss, ls
+                    best = (fx, fy, rh, rw, ss, ls)
+        return best
+
+    def insert(self, rw: float, rh: float, rid: Any = None) -> bool:
+        pos = self._find_pos(float(rw), float(rh))
+        if pos is None:
+            return False
+        px, py, pw, ph, _, _ = pos
+        self.used_rects.append(_MaxRectsRect(px, py, pw, ph, rid))
+        new_free: List[Tuple[float, float, float, float]] = []
+        for fx, fy, fw, fh in self.free_rects:
+            if px >= fx + fw - 1e-6 or px + pw <= fx + 1e-6 or py >= fy + fh - 1e-6 or py + ph <= fy + 1e-6:
+                new_free.append((fx, fy, fw, fh))
+                continue
+            if px > fx + 1e-6:
+                new_free.append((fx, fy, px - fx, fh))
+            if px + pw < fx + fw - 1e-6:
+                new_free.append((px + pw, fy, (fx + fw) - (px + pw), fh))
+            if py > fy + 1e-6:
+                new_free.append((fx, fy, fw, py - fy))
+            if py + ph < fy + fh - 1e-6:
+                new_free.append((fx, py + ph, fw, (fy + fh) - (py + ph)))
+        pruned: List[Tuple[float, float, float, float]] = []
+        for i, a in enumerate(new_free):
+            ax, ay, aw, ah = a
+            if aw <= 1e-6 or ah <= 1e-6:
+                continue
+            contained = False
+            for j, b in enumerate(new_free):
+                if i == j:
+                    continue
+                bx, by, bw, bh = b
+                if ax >= bx - 1e-6 and ay >= by - 1e-6 and ax + aw <= bx + bw + 1e-6 and ay + ah <= by + bh + 1e-6:
+                    if not (abs(ax - bx) <= 1e-6 and abs(ay - by) <= 1e-6 and abs(aw - bw) <= 1e-6 and abs(ah - bh) <= 1e-6 and i < j):
+                        contained = True
+                        break
+            if not contained:
+                pruned.append(a)
+        self.free_rects = pruned
+        return True
+
+    def __iter__(self):
+        return iter(self.used_rects)
+
+
+class _MaxRectsPacker:
+    """Built-in pure-Python MaxRects-BSSF 2D plate nesting engine."""
+    def __init__(self, rotation: bool = True) -> None:
+        self._rotation = bool(rotation)
+        self._rects: List[Tuple[float, float, Any]] = []
+        self._bins: List[_MaxRectsBin] = []
+
+    def add_rect(self, width: float, height: float, rid: Any = None) -> None:
+        self._rects.append((float(width), float(height), rid))
+
+    def add_bin(self, width: float, height: float, count: int = 1) -> None:
+        for _ in range(max(1, int(count))):
+            self._bins.append(_MaxRectsBin(float(width), float(height), rotation=self._rotation))
+
+    def pack(self) -> None:
+        ordered = sorted(self._rects, key=lambda r: max(r[0], r[1]) * min(r[0], r[1]), reverse=True)
+        for rw, rh, rid in ordered:
+            for abin in self._bins:
+                if abin.insert(rw, rh, rid):
+                    break
+
+    def rect_list(self) -> List[Tuple[int, float, float, float, float, Any]]:
+        out: List[Tuple[int, float, float, float, float, Any]] = []
+        for b_idx, abin in enumerate(self._bins):
+            for r in abin.used_rects:
+                out.append((b_idx, r.x, r.y, r.width, r.height, r.rid))
+        return out
+
+    def __iter__(self):
+        return iter([b for b in self._bins if b.used_rects])
+
+
+def _builtin_new_packer(rotation: bool = True) -> _MaxRectsPacker:
+    return _MaxRectsPacker(rotation=rotation)
+
+_rp_new_packer = _builtin_new_packer
+
+PLUGIN_VERSION = "1.1.1"
 PLUGIN_NAME = "Orca Flexi & Bobblehead Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 MAX_POLY_WARN = 250_000
@@ -478,7 +591,7 @@ class MeshIO:
         return mesh, info
 
     @staticmethod
-    def export_binary_stl(mesh: MeshData, header_label: str = "Orca Flexi & Bobblehead Studio v1.1.0") -> bytes:
+    def export_binary_stl(mesh: MeshData, header_label: str = "Orca Flexi & Bobblehead Studio v1.1.1") -> bytes:
         hdr = header_label.encode("ascii", errors="ignore")[:80].ljust(80, b"\x00")
         n = len(mesh.tris)
         if n == 0:
@@ -1094,13 +1207,13 @@ class FlexiBobbleheadEngine:
     """Unified engine for Print-in-Place Articulated Flexi toys and Bobbleheads."""
 
     @staticmethod
-    def _nest_parts_rectpack(
+    def _nest_parts_maxrects(
         items: List[Tuple[str, MeshData]],
         bed_w: float = 250.0,
         bed_h: float = 250.0,
         margin: float = 10.0,
     ) -> List[Tuple[str, MeshData, Tuple[float, float, float]]]:
-        """Auto-nest multi-part assemblies on Z=0 with zero XY collisions using rectpack."""
+        """Auto-nest multi-part assemblies on Z=0 with zero XY collisions using built-in MaxRects-BSSF."""
         prepared: List[Tuple[str, MeshData, float, float]] = []
         for name, m in items:
             if m is None or m.is_empty():
@@ -1586,7 +1699,7 @@ class FlexiBobbleheadEngine:
             )
             raw_parts.append(("Bobblehead_Helical_Spring", spr))
 
-        nested = FlexiBobbleheadEngine._nest_parts_rectpack(raw_parts)
+        nested = FlexiBobbleheadEngine._nest_parts_maxrects(raw_parts)
         tot_tris = sum(len(m.tris) for _, m, _ in nested)
         tot_vol = round(sum(m.volume_cm3() for _, m, _ in nested), 2)
         tot_oe = sum(m.count_open_edges() for _, m, _ in nested)
@@ -1717,8 +1830,8 @@ html[data-theme="light"] .est-bar{background:#f8fafc;border-color:#cbd5e1;color:
       <span class="badge">v__PLUGIN_VERSION__ · 3D CSG</span>
     </div>
     <div class="top-actions">
-      <button class="btn-xs" id="btnSavePreset">Save</button>
-      <button class="btn-xs" id="btnLoadPreset">Load</button>
+      <button class="btn-xs" id="btnSavePreset" data-i18n="btn_save">Save</button>
+      <button class="btn-xs" id="btnLoadPreset" data-i18n="btn_load">Load</button>
       <button class="btn-xs" id="btnTheme" title="Toggle Light / Dark Theme">☀️</button>
       <select id="langSel" style="width:auto;padding:4px 7px;font-size:11px">
         <option value="en">EN</option><option value="pt">PT</option><option value="es">ES</option>
@@ -1729,11 +1842,11 @@ html[data-theme="light"] .est-bar{background:#f8fafc;border-color:#cbd5e1;color:
 
   <div class="recipes">
     <span class="rlbl" data-i18n="starters">1-Click Starters:</span>
-    <button class="pill" data-recipe="flexi_slug">Flexi Slug (X · 6 Segs)</button>
-    <button class="pill" data-recipe="flexi_dino">Flexi Dino (X · Mixed)</button>
-    <button class="pill" data-recipe="flexi_vertical">Standing Flexi (Z · Vertical)</button>
-    <button class="pill" data-recipe="bobble_chibi">Chibi Bobblehead (S-Spring)</button>
-    <button class="pill" data-recipe="bobble_bust">Bust Bobblehead (Helical)</button>
+    <button class="pill" data-recipe="flexi_slug" data-i18n="rec_slug">Flexi Slug (X · 6 Segs)</button>
+    <button class="pill" data-recipe="flexi_dino" data-i18n="rec_dino">Flexi Dino (X · Mixed)</button>
+    <button class="pill" data-recipe="flexi_vertical" data-i18n="rec_vert">Standing Flexi (Z · Vertical)</button>
+    <button class="pill" data-recipe="bobble_chibi" data-i18n="rec_chibi">Chibi Bobblehead (S-Spring)</button>
+    <button class="pill" data-recipe="bobble_bust" data-i18n="rec_bust">Bust Bobblehead (Helical)</button>
   </div>
 
   <div class="tabs">
@@ -1745,20 +1858,20 @@ html[data-theme="light"] .est-bar{background:#f8fafc;border-color:#cbd5e1;color:
     <div class="card">
       <div class="card-title">
         <span data-i18n="sec_source">1. Interactive 3D Model &amp; Cut Planes</span>
-        <span class="badge" id="meshBadge">Flexi Slug Starter</span>
+        <span class="badge" id="meshBadge" data-i18n="badge_starter_slug">Flexi Slug Starter</span>
       </div>
       <div class="dropzone" id="dropzone">
         <strong data-i18n="drop_title">Drop any .STL or .3MF here (or click to browse)</strong>
-        <span id="meshStats">100% offline · Real 3D preview · X / Y / Z cuts</span>
+        <span id="meshStats" data-i18n="drop_sub">100% offline · Real 3D preview · X / Y / Z cuts</span>
         <input type="file" id="fileInp" accept=".stl,.3mf" style="display:none">
       </div>
       <div class="field-grid" style="margin-bottom:6px">
         <div class="field">
           <select id="starterSel">
-            <option value="flexi_slug">Flexi Slug Starter (112mm)</option>
-            <option value="flexi_dino">Flexi Dino Silhouette (108mm)</option>
-            <option value="bobble_chibi">Chibi Figure Starter (94mm)</option>
-            <option value="bobble_bust">Classic Bust Starter (104mm)</option>
+            <option value="flexi_slug" data-i18n="st_slug">Flexi Slug Starter (112mm)</option>
+            <option value="flexi_dino" data-i18n="st_dino">Flexi Dino Silhouette (108mm)</option>
+            <option value="bobble_chibi" data-i18n="st_chibi">Chibi Figure Starter (94mm)</option>
+            <option value="bobble_bust" data-i18n="st_bust">Classic Bust Starter (104mm)</option>
           </select>
         </div>
         <div class="field">
@@ -1768,10 +1881,10 @@ html[data-theme="light"] .est-bar{background:#f8fafc;border-color:#cbd5e1;color:
 
       <div class="cam-bar">
         <div class="cam-group">
-          <button class="btn-xs active" data-cam="iso">3D Orbit</button>
-          <button class="btn-xs" data-cam="front">Front (X-Z)</button>
-          <button class="btn-xs" data-cam="side">Side (Y-Z)</button>
-          <button class="btn-xs" data-cam="top">Top (X-Y)</button>
+          <button class="btn-xs active" data-cam="iso" data-i18n="cam_iso">3D Orbit</button>
+          <button class="btn-xs" data-cam="front" data-i18n="cam_front">Front (X-Z)</button>
+          <button class="btn-xs" data-cam="side" data-i18n="cam_side">Side (Y-Z)</button>
+          <button class="btn-xs" data-cam="top" data-i18n="cam_top">Top (X-Y)</button>
         </div>
         <span style="font-size:10.5px;color:var(--muted)" id="prevDim">112 × 29.5 × 18.9 mm</span>
       </div>
@@ -1780,11 +1893,11 @@ html[data-theme="light"] .est-bar{background:#f8fafc;border-color:#cbd5e1;color:
         <canvas id="prevCanvas"></canvas>
       </div>
       <div class="prev-legend">
-        <span>Drag background to orbit · Drag handles to move cuts</span>
+        <span data-i18n="prev_hint">Drag background to orbit · Drag handles to move cuts</span>
         <span>
-          <span class="dot" style="background:#10b981"></span>OK
-          <span class="dot" style="background:#f59e0b;margin-left:6px"></span>Thin
-          <span class="dot" style="background:#ef4444;margin-left:6px"></span>Risky
+          <span class="dot" style="background:#10b981"></span><span data-i18n="leg_ok">OK</span>
+          <span class="dot" style="background:#f59e0b;margin-left:6px"></span><span data-i18n="leg_thin">Thin</span>
+          <span class="dot" style="background:#ef4444;margin-left:6px"></span><span data-i18n="leg_risky">Risky</span>
         </span>
       </div>
       <div class="status warn" id="warnBox" style="display:none;margin-top:6px"></div>
@@ -1797,9 +1910,9 @@ html[data-theme="light"] .est-bar{background:#f8fafc;border-color:#cbd5e1;color:
           <div class="field">
             <label data-i18n="lbl_axis">Cut Axis</label>
             <select id="fx_axis">
-              <option value="x">Along X (Horizontal)</option>
-              <option value="y">Along Y (Depth)</option>
-              <option value="z">Along Z (Vertical)</option>
+              <option value="x" data-i18n="ax_x">Along X (Horizontal)</option>
+              <option value="y" data-i18n="ax_y">Along Y (Depth)</option>
+              <option value="z" data-i18n="ax_z">Along Z (Vertical)</option>
             </select>
           </div>
           <div class="field">
@@ -1809,10 +1922,10 @@ html[data-theme="light"] .est-bar{background:#f8fafc;border-color:#cbd5e1;color:
           <div class="field">
             <label data-i18n="lbl_joint">Default Joint</label>
             <select id="fx_joint">
-              <option value="pin_slot">Pin-in-Slot</option>
-              <option value="chain_link">Chain-Link</option>
-              <option value="ball_socket">Ball-in-Socket</option>
-              <option value="split_only">Split Only</option>
+              <option value="pin_slot" data-i18n="j_pin_slot">Pin-in-Slot</option>
+              <option value="chain_link" data-i18n="j_chain_link">Chain-Link</option>
+              <option value="ball_socket" data-i18n="j_ball_socket">Ball-in-Socket</option>
+              <option value="split_only" data-i18n="j_split_only">Split Only</option>
             </select>
           </div>
         </div>
@@ -1825,15 +1938,15 @@ html[data-theme="light"] .est-bar{background:#f8fafc;border-color:#cbd5e1;color:
           <div class="field"><label data-i18n="lbl_trim">Flat Bottom Trim (mm)</label><input type="number" id="fx_trim" value="0.4" min="0.0" max="3.0" step="0.2"></div>
           <div class="field" style="justify-content:flex-end">
             <div style="display:flex;gap:5px">
-              <button class="btn-xs" id="btnDistribute" style="flex:1;padding:6px">Distribute Evenly</button>
-              <button class="btn-xs" id="btnAddCut" style="flex:1;padding:6px;border-color:var(--pri2);color:var(--pri2)">+ Add Cut</button>
+              <button class="btn-xs" id="btnDistribute" style="flex:1;padding:6px" data-i18n="btn_dist">Distribute Evenly</button>
+              <button class="btn-xs" id="btnAddCut" style="flex:1;padding:6px;border-color:var(--pri2);color:var(--pri2)" data-i18n="btn_add_cut">+ Add Cut</button>
             </div>
           </div>
         </div>
 
         <div class="cut-toolbar">
-          <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase">Per-Cut Joint Placement (Click or Drag in 3D)</span>
-          <button class="btn-xs" id="btnApplyAll">Apply Joint to All</button>
+          <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase" data-i18n="lbl_per_cut">Per-Cut Joint Placement (Click or Drag in 3D)</span>
+          <button class="btn-xs" id="btnApplyAll" data-i18n="btn_apply_all">Apply Joint to All</button>
         </div>
         <div class="cut-list" id="cutList"></div>
         <div class="advisor" id="flexiAdvisor"></div>
@@ -1853,9 +1966,9 @@ html[data-theme="light"] .est-bar{background:#f8fafc;border-color:#cbd5e1;color:
         <div class="field" style="margin-bottom:7px">
           <label data-i18n="lbl_spring">Spring Mechanism</label>
           <select id="bb_spr">
-            <option value="compliant_s">Flat Compliant S-Spring (PLA/PETG Best Durability)</option>
-            <option value="helical_coil">3D-Printable Helical Coil Spring</option>
-            <option value="metal_socket">Commercial Metal Spring Mounts Only (8-12mm)</option>
+            <option value="compliant_s" data-i18n="spr_s">Flat Compliant S-Spring (PLA/PETG Best Durability)</option>
+            <option value="helical_coil" data-i18n="spr_helical">3D-Printable Helical Coil Spring</option>
+            <option value="metal_socket" data-i18n="spr_metal">Commercial Metal Spring Mounts Only (8-12mm)</option>
           </select>
         </div>
         <div class="field-grid">
@@ -1867,29 +1980,21 @@ html[data-theme="light"] .est-bar{background:#f8fafc;border-color:#cbd5e1;color:
 
       <div class="est-bar">
         <span id="estText">5 cuts · 6 segments · Adaptive 3D hinges</span>
-        <span style="color:var(--ok);font-weight:700">0-Error CSG</span>
+        <span style="color:var(--ok);font-weight:700" data-i18n="badge_csg">0-Error CSG</span>
       </div>
 
       <div class="action-bar">
         <button class="btn-pri" id="btnGen3mf" data-i18n="btn_export_3mf">Export Ready-to-Print .3MF</button>
         <button class="btn-sec" id="btnGenStl">STL</button>
       </div>
-      <div class="status" id="statusBox">Ready. Orbit the 3D model, drag cut planes, or drop any .STL/.3MF.</div>
+      <div class="status" id="statusBox" data-i18n="status_ready">Ready. Orbit the 3D model, drag cut planes, or drop any .STL/.3MF.</div>
     </div>
   </div>
 </div>
 
 <script>
 const INIT_STATE = __INIT_STATE_JSON__;
-const I18N = {
-  en:{starters:"1-Click Starters:",tab_flexi:"Auto-Flexi Slicer (3-Axis PIP)",tab_bobble:"STL to Bobblehead Maker",sec_source:"1. Interactive 3D Model & Cut Planes",drop_title:"Drop any .STL or .3MF here (or click to browse)",btn_load_starter:"Load Starter",sec_flexi:"2. 3-Axis Articulated Joint Studio",lbl_axis:"Cut Axis",lbl_segs:"Auto Segments",lbl_joint:"Default Joint",lbl_gap:"Cut Gap (mm)",lbl_clr:"PIP Clearance (mm)",lbl_pin:"Pin / Ball Ø (mm)",lbl_trim:"Flat Bottom Trim (mm)",sec_bobble:"2. Bobblehead Neck Split & Spring",lbl_neck:"Neck Cut Height:",lbl_tilt:"Cut Tilt (°)",lbl_hscale:"Head Scale (×)",lbl_bclr:"PIP Clearance (mm)",lbl_spring:"Spring Mechanism",lbl_sdia:"Cavity Ø (mm)",lbl_sdep:"Cavity Depth (mm)",btn_export_3mf:"Export Ready-to-Print .3MF"},
-  pt:{starters:"Starters 1-Clique:",tab_flexi:"Auto-Flexi 3 Eixos (PIP)",tab_bobble:"STL para Bobblehead",sec_source:"1. Modelo 3D Interativo e Planos de Corte",drop_title:"Arraste qualquer .STL ou .3MF aqui (ou clique)",btn_load_starter:"Carregar Starter",sec_flexi:"2. Estúdio de Articulações 3 Eixos",lbl_axis:"Eixo de Corte",lbl_segs:"Auto Segmentos",lbl_joint:"Junta Padrão",lbl_gap:"Folga Corte (mm)",lbl_clr:"Folga PIP (mm)",lbl_pin:"Ø Pino / Esfera (mm)",lbl_trim:"Base Plana (mm)",sec_bobble:"2. Corte do Pescoço e Mola Bobblehead",lbl_neck:"Altura Corte Pescoço:",lbl_tilt:"Inclinação (°)",lbl_hscale:"Escala Cabeça (×)",lbl_bclr:"Folga PIP (mm)",lbl_spring:"Mecanismo de Mola",lbl_sdia:"Ø Cavidade (mm)",lbl_sdep:"Prof. Cavidade (mm)",btn_export_3mf:"Exportar .3MF Pronto"},
-  es:{starters:"Starters 1-Clic:",tab_flexi:"Auto-Flexi 3 Ejes (PIP)",tab_bobble:"STL a Bobblehead",sec_source:"1. Modelo 3D Interactivo y Cortes",drop_title:"Arrastra cualquier .STL o .3MF aquí",btn_load_starter:"Cargar Starter",sec_flexi:"2. Estudio de Articulaciones 3 Ejes",lbl_axis:"Eje de Corte",lbl_segs:"Auto Segmentos",lbl_joint:"Junta Base",lbl_gap:"Hueco Corte (mm)",lbl_clr:"Holgura PIP (mm)",lbl_pin:"Ø Pin / Bola (mm)",lbl_trim:"Base Plana (mm)",sec_bobble:"2. Corte de Cuello y Resorte",lbl_neck:"Altura de Corte:",lbl_tilt:"Inclinación (°)",lbl_hscale:"Escala Cabeza (×)",lbl_bclr:"Holgura PIP (mm)",lbl_spring:"Tipo de Resorte",lbl_sdia:"Ø Cavidad (mm)",lbl_sdep:"Prof. Cavidad (mm)",btn_export_3mf:"Exportar .3MF Listo"},
-  de:{starters:"1-Klick-Vorlagen:",tab_flexi:"3-Achsen Auto-Flexi (PIP)",tab_bobble:"STL zu Wackelkopf",sec_source:"1. Interaktives 3D-Modell & Schnitte",drop_title:".STL oder .3MF hier ablegen (oder klicken)",btn_load_starter:"Vorlage laden",sec_flexi:"2. 3-Achsen Gelenk-Studio",lbl_axis:"Schnittachse",lbl_segs:"Auto-Segmente",lbl_joint:"Standard-Gelenk",lbl_gap:"Schnittspalt (mm)",lbl_clr:"PIP-Spiel (mm)",lbl_pin:"Pin / Kugel Ø (mm)",lbl_trim:"Flacher Boden (mm)",sec_bobble:"2. Hals-Schnitt & Feder",lbl_neck:"Halsschnitt-Höhe:",lbl_tilt:"Neigung (°)",lbl_hscale:"Kopfskala (×)",lbl_bclr:"PIP-Spiel (mm)",lbl_spring:"Federmechanismus",lbl_sdia:"Buchse Ø (mm)",lbl_sdep:"Tiefe (mm)",btn_export_3mf:"Druckfertiges .3MF"},
-  fr:{starters:"Modèles 1-Clic:",tab_flexi:"Auto-Flexi 3 Axes (PIP)",tab_bobble:"STL en Bobblehead",sec_source:"1. Modèle 3D Interactif & Coupes",drop_title:"Déposez un .STL ou .3MF ici",btn_load_starter:"Charger Modèle",sec_flexi:"2. Studio d'Articulations 3 Axes",lbl_axis:"Axe de Coupe",lbl_segs:"Auto Segments",lbl_joint:"Joint par Défaut",lbl_gap:"Jeu Coupe (mm)",lbl_clr:"Jeu PIP (mm)",lbl_pin:"Ø Pivot / Bille (mm)",lbl_trim:"Base Plate (mm)",sec_bobble:"2. Coupe du Cou & Ressort",lbl_neck:"Hauteur Coupe:",lbl_tilt:"Inclinaison (°)",lbl_hscale:"Échelle Tête (×)",lbl_bclr:"Jeu PIP (mm)",lbl_spring:"Mécanisme Ressort",lbl_sdia:"Ø Cavité (mm)",lbl_sdep:"Profondeur (mm)",btn_export_3mf:"Exporter .3MF Prêt"},
-  zh:{starters:"一键模板:",tab_flexi:"三轴自动关节切片 (PIP)",tab_bobble:"STL 转摇头公仔",sec_source:"1. 交互式 3D 模型与切面",drop_title:"拖放 .STL 或 .3MF 文件到此处",btn_load_starter:"加载模板",sec_flexi:"2. 三轴关节工作室",lbl_axis:"切割轴",lbl_segs:"自动段数",lbl_joint:"默认关节",lbl_gap:"切缝 (mm)",lbl_clr:"间隙 (mm)",lbl_pin:"轴/球径 (mm)",lbl_trim:"平底修剪 (mm)",sec_bobble:"2. 颈部切割与弹簧",lbl_neck:"颈部切割高度:",lbl_tilt:"倾角 (°)",lbl_hscale:"头部缩放 (×)",lbl_bclr:"间隙 (mm)",lbl_spring:"弹簧机构",lbl_sdia:"孔径 (mm)",lbl_sdep:"孔深 (mm)",btn_export_3mf:"导出即打 .3MF"},
-  ja:{starters:"ワンクリック:",tab_flexi:"3軸オートフレキシ (PIP)",tab_bobble:"ボブルヘッド作成",sec_source:"1. 3Dモデル＆カット面",drop_title:".STL または .3MF をドロップ",btn_load_starter:"読込",sec_flexi:"2. 3軸ジョイントスタジオ",lbl_axis:"カット軸",lbl_segs:"自動分割数",lbl_joint:"標準ジョイント",lbl_gap:"カット隙間 (mm)",lbl_clr:"クリアランス (mm)",lbl_pin:"ピン/球 Ø (mm)",lbl_trim:"底面カット (mm)",sec_bobble:"2. 首カット＆スプリング",lbl_neck:"首カット高さ:",lbl_tilt:"傾斜 (°)",lbl_hscale:"頭スケール (×)",lbl_bclr:"クリアランス (mm)",lbl_spring:"スプリング種類",lbl_sdia:"穴径 (mm)",lbl_sdep:"深さ (mm)",btn_export_3mf:".3MF を出力"}
-};
+const I18N = {"en":{"btn_save":"Save","btn_load":"Load","starters":"1-Click Starters:","rec_slug":"Flexi Slug (X · 6 Segs)","rec_dino":"Flexi Dino (X · Mixed)","rec_vert":"Standing Flexi (Z · Vertical)","rec_chibi":"Chibi Bobblehead (S-Spring)","rec_bust":"Bust Bobblehead (Helical)","tab_flexi":"Auto-Flexi Slicer (3-Axis PIP)","tab_bobble":"STL to Bobblehead Maker","sec_source":"1. Interactive 3D Model & Cut Planes","badge_starter_slug":"Flexi Slug Starter","drop_title":"Drop any .STL or .3MF here (or click to browse)","drop_sub":"100% offline · Real 3D preview · X / Y / Z cuts","st_slug":"Flexi Slug Starter (112mm)","st_dino":"Flexi Dino Silhouette (108mm)","st_chibi":"Chibi Figure Starter (94mm)","st_bust":"Classic Bust Starter (104mm)","btn_load_starter":"Load Starter","cam_iso":"3D Orbit","cam_front":"Front (X-Z)","cam_side":"Side (Y-Z)","cam_top":"Top (X-Y)","prev_hint":"Drag background to orbit · Drag handles to move cuts","leg_ok":"OK","leg_thin":"Thin","leg_risky":"Risky","sec_flexi":"2. 3-Axis Articulated Joint Studio","lbl_axis":"Cut Axis","ax_x":"Along X (Horizontal)","ax_y":"Along Y (Depth)","ax_z":"Along Z (Vertical)","lbl_segs":"Auto Segments","lbl_joint":"Default Joint","j_pin_slot":"Pin-in-Slot","j_chain_link":"Chain-Link","j_ball_socket":"Ball-in-Socket","j_split_only":"Split Only","lbl_gap":"Cut Gap (mm)","lbl_clr":"PIP Clearance (mm)","lbl_pin":"Pin / Ball Ø (mm)","lbl_trim":"Flat Bottom Trim (mm)","btn_dist":"Distribute Evenly","btn_add_cut":"+ Add Cut","lbl_per_cut":"Per-Cut Joint Placement (Click or Drag in 3D)","btn_apply_all":"Apply Joint to All","sec_bobble":"2. Bobblehead Neck Split & Spring","lbl_neck":"Neck Cut Height:","lbl_tilt":"Cut Tilt (°)","lbl_hscale":"Head Scale (×)","lbl_bclr":"PIP Clearance (mm)","lbl_spring":"Spring Mechanism","spr_s":"Flat Compliant S-Spring (PLA/PETG Best Durability)","spr_helical":"3D-Printable Helical Coil Spring","spr_metal":"Commercial Metal Spring Mounts Only (8-12mm)","lbl_sdia":"Cavity Ø (mm)","lbl_sdep":"Cavity Depth (mm)","badge_csg":"0-Error CSG","btn_export_3mf":"Export Ready-to-Print .3MF","status_ready":"Ready. Orbit the 3D model, drag cut planes, or drop any .STL/.3MF.","theme_tip":"Toggle Light / Dark Theme","tip_pct":"Position % along axis","tip_del":"Remove cut","w_float":"Float! ","w_gap_float":"Gap/Float! ","w_islands":"Islands! ","w_close":"Close! ","w_tip":"Tip! ","w_thin_bad":"Thin! ","w_thin":"Thin ","r_z_split":"Split Only on Vertical Z-axis leaves the upper body floating disconnected in mid-air — switch to Pin-in-Slot, Chain-Link, or Ball-in-Socket.","r_gap_float":"Crosses {n} separate parts with an empty air gap in the center — hinge will float or pieces will detach!","r_islands":"Crosses {n} disconnected regions — outer fragments will break off floating! Move cut to a single-body zone.","r_close":"Too close to neighbor cut ({d} mm) — segments will merge or break.","r_tip":"Too close to model tip ({p}%) — move inward so the end cap stays solid.","r_thin_bad":"Cross-section ({w}×{h} mm) is too thin for a strong {j} — drag to a thicker area.","r_thin_ok":"Narrow zone ({w}×{h} mm) — adaptive micro-hinge will auto-scale inside the walls.","cut_lbl":"Cut","more_lbl":"more","adv_alert":"Placement Alert: ","adv_adapt":"Adaptive Fit: ","adv_all_ok":"All {n} cuts sit in solid cross-sections ({ax}-axis · {sp} mm span).","bb_thin":"Very thin neck ({w}×{h} mm) at {p}% — consider moving the cut plane to a wider section.","bb_clamp":"Neck width is {nw} mm at {p}% — cavity & spring will auto-clamp to Ø{ms} mm to protect outer walls.","bb_ok":"Solid neck ({w}×{h} mm) at {p}% — Ø{sd} mm cavity fits cleanly.","hud_ax_x":"X-AXIS (HORIZONTAL)","hud_ax_y":"Y-AXIS (DEPTH)","hud_ax_z":"Z-AXIS (VERTICAL)","hud_cuts":"CUTS","hud_neck":"NECK CUT","est_flexi":"{c} cuts · {s} segments · {ax}-axis","est_head":"Head","spr_s_short":"Compliant S-Spring","spr_h_short":"Helical Spring","spr_m_short":"Metal Mounts","msg_max_cuts":"Maximum 11 cuts (12 segments) reached.","msg_reading":"Reading {f} & building 3D preview...","msg_saved":"Preset saved locally.","msg_save_unavail":"Save unavailable in this webview.","msg_no_preset":"No saved preset found.","msg_restored":"Saved preset restored.","msg_load_err":"Could not load saved preset.","msg_running":"Running 3D CSG boolean engine ({fmt})...","msg_load_fail":"Failed to load mesh.","msg_loaded":"Loaded {l} ({t} tris).","msg_gen_fail":"Generation failed.","lbl_tris":"tris","lbl_open_edges":"open edges","lbl_custom_mesh":"Custom Mesh"},"pt":{"btn_save":"Salvar","btn_load":"Carregar","starters":"Starters 1-Clique:","rec_slug":"Lesma Flexi (X · 6 Segs)","rec_dino":"Dino Flexi (X · Misto)","rec_vert":"Flexi em Pé (Z · Vertical)","rec_chibi":"Bobblehead Chibi (Mola S)","rec_bust":"Bobblehead Busto (Espiral)","tab_flexi":"Auto-Flexi 3 Eixos (PIP)","tab_bobble":"STL para Bobblehead","sec_source":"1. Modelo 3D Interativo e Planos de Corte","badge_starter_slug":"Starter Lesma Flexi","drop_title":"Arraste qualquer .STL ou .3MF aqui (ou clique)","drop_sub":"100% offline · Prévia 3D real · Cortes X / Y / Z","st_slug":"Starter Lesma Flexi (112mm)","st_dino":"Silhueta Dino Flexi (108mm)","st_chibi":"Starter Figura Chibi (94mm)","st_bust":"Starter Busto Clássico (104mm)","btn_load_starter":"Carregar Starter","cam_iso":"Órbita 3D","cam_front":"Frente (X-Z)","cam_side":"Lado (Y-Z)","cam_top":"Topo (X-Y)","prev_hint":"Arraste o fundo para girar · Arraste os pinos para mover cortes","leg_ok":"OK","leg_thin":"Fino","leg_risky":"Risco","sec_flexi":"2. Estúdio de Articulações 3 Eixos","lbl_axis":"Eixo de Corte","ax_x":"Ao longo de X (Horizontal)","ax_y":"Ao longo de Y (Profundidade)","ax_z":"Ao longo de Z (Vertical)","lbl_segs":"Auto Segmentos","lbl_joint":"Junta Padrão","j_pin_slot":"Pino-em-Rasgo","j_chain_link":"Elo de Corrente","j_ball_socket":"Esfera-e-Soquete","j_split_only":"Apenas Dividir","lbl_gap":"Folga Corte (mm)","lbl_clr":"Folga PIP (mm)","lbl_pin":"Ø Pino / Esfera (mm)","lbl_trim":"Base Plana (mm)","btn_dist":"Distribuir Igual","btn_add_cut":"+ Add Corte","lbl_per_cut":"Junta por Corte (Clique ou Arraste em 3D)","btn_apply_all":"Aplicar em Todos","sec_bobble":"2. Corte do Pescoço e Mola Bobblehead","lbl_neck":"Altura Corte Pescoço:","lbl_tilt":"Inclinação (°)","lbl_hscale":"Escala Cabeça (×)","lbl_bclr":"Folga PIP (mm)","lbl_spring":"Mecanismo de Mola","spr_s":"Mola S Flexível Plana (Melhor Durabilidade PLA/PETG)","spr_helical":"Mola Espiral Helicoidal 3D","spr_metal":"Apenas Encaixes p/ Mola Metálica (8-12mm)","lbl_sdia":"Ø Cavidade (mm)","lbl_sdep":"Prof. Cavidade (mm)","badge_csg":"CSG 0-Erros","btn_export_3mf":"Exportar .3MF Pronto","status_ready":"Pronto. Gire o modelo 3D, arraste os planos de corte ou solte um .STL/.3MF.","theme_tip":"Alternar Tema Claro / Escuro","tip_pct":"Posição % ao longo do eixo","tip_del":"Remover corte","w_float":"Flutua! ","w_gap_float":"Vão/Flutua! ","w_islands":"Ilhas! ","w_close":"Perto! ","w_tip":"Ponta! ","w_thin_bad":"Fino! ","w_thin":"Fino ","r_z_split":"Apenas Dividir no eixo Z vertical deixa a parte superior flutuando solta — troque para Pino-em-Rasgo, Elo de Corrente ou Esfera-e-Soquete.","r_gap_float":"Cruza {n} partes separadas com vão vazio no centro — a junta vai flutuar ou soltar!","r_islands":"Cruza {n} regiões desconexas — fragmentos externos vão soltar flutuando! Mova o corte para uma zona única.","r_close":"Muito perto do corte vizinho ({d} mm) — os segmentos podem fundir ou quebrar.","r_tip":"Muito perto da extremidade ({p}%) — mova para dentro para manter a ponta sólida.","r_thin_bad":"Seção ({w}×{h} mm) fina demais para {j} resistente — arraste para uma área mais espessa.","r_thin_ok":"Zona estreita ({w}×{h} mm) — micro-junta adaptativa será ajustada automaticamente dentro das paredes.","cut_lbl":"Corte","more_lbl":"mais","adv_alert":"Alerta de Posição: ","adv_adapt":"Ajuste Adaptativo: ","adv_all_ok":"Todos os {n} cortes estão em seções sólidas (eixo {ax} · vão de {sp} mm).","bb_thin":"Pescoço muito fino ({w}×{h} mm) em {p}% — considere mover o plano de corte para uma seção mais larga.","bb_clamp":"Largura do pescoço é {nw} mm em {p}% — cavidade e mola serão limitadas a Ø{ms} mm para proteger as paredes.","bb_ok":"Pescoço sólido ({w}×{h} mm) em {p}% — cavidade Ø{sd} mm encaixa perfeitamente.","hud_ax_x":"EIXO X (HORIZONTAL)","hud_ax_y":"EIXO Y (PROFUNDIDADE)","hud_ax_z":"EIXO Z (VERTICAL)","hud_cuts":"CORTES","hud_neck":"CORTE PESCOÇO","est_flexi":"{c} cortes · {s} segmentos · eixo {ax}","est_head":"Cabeça","spr_s_short":"Mola S Flexível","spr_h_short":"Mola Helicoidal","spr_m_short":"Encaixe Metálico","msg_max_cuts":"Máximo de 11 cortes (12 segmentos) atingido.","msg_reading":"Lendo {f} e gerando prévia 3D...","msg_saved":"Preset salvo localmente.","msg_save_unavail":"Salvar indisponível nesta janela.","msg_no_preset":"Nenhum preset salvo encontrado.","msg_restored":"Preset salvo restaurado.","msg_load_err":"Não foi possível carregar o preset salvo.","msg_running":"Executando motor booleano CSG 3D ({fmt})...","msg_load_fail":"Falha ao carregar malha.","msg_loaded":"Carregado {l} ({t} triângulos).","msg_gen_fail":"Falha na geração.","lbl_tris":"triângulos","lbl_open_edges":"arestas abertas","lbl_custom_mesh":"Malha Personalizada"},"es":{"btn_save":"Guardar","btn_load":"Cargar","starters":"Starters 1-Clic:","rec_slug":"Babosa Flexi (X · 6 Segs)","rec_dino":"Dino Flexi (X · Mixto)","rec_vert":"Flexi Vertical (Z)","rec_chibi":"Bobblehead Chibi (Resorte S)","rec_bust":"Bobblehead Busto (Helicoidal)","tab_flexi":"Auto-Flexi 3 Ejes (PIP)","tab_bobble":"STL a Bobblehead","sec_source":"1. Modelo 3D Interactivo y Cortes","badge_starter_slug":"Starter Babosa Flexi","drop_title":"Arrastra cualquier .STL o .3MF aquí (o haz clic)","drop_sub":"100% offline · Vista 3D real · Cortes X / Y / Z","st_slug":"Starter Babosa Flexi (112mm)","st_dino":"Silueta Dino Flexi (108mm)","st_chibi":"Starter Figura Chibi (94mm)","st_bust":"Starter Busto Clásico (104mm)","btn_load_starter":"Cargar Starter","cam_iso":"Órbita 3D","cam_front":"Frontal (X-Z)","cam_side":"Lateral (Y-Z)","cam_top":"Superior (X-Y)","prev_hint":"Arrastra el fondo para girar · Arrastra los tiradores para mover cortes","leg_ok":"OK","leg_thin":"Delgado","leg_risky":"Riesgo","sec_flexi":"2. Estudio de Articulaciones 3 Ejes","lbl_axis":"Eje de Corte","ax_x":"A lo largo de X (Horizontal)","ax_y":"A lo largo de Y (Profundidad)","ax_z":"A lo largo de Z (Vertical)","lbl_segs":"Auto Segmentos","lbl_joint":"Junta Base","j_pin_slot":"Pasador-Ranura","j_chain_link":"Eslabón","j_ball_socket":"Rótula Esférica","j_split_only":"Solo Dividir","lbl_gap":"Hueco Corte (mm)","lbl_clr":"Holgura PIP (mm)","lbl_pin":"Ø Pin / Bola (mm)","lbl_trim":"Base Plana (mm)","btn_dist":"Distribuir Igual","btn_add_cut":"+ Añadir Corte","lbl_per_cut":"Junta por Corte (Clic o Arrastrar en 3D)","btn_apply_all":"Aplicar a Todos","sec_bobble":"2. Corte de Cuello y Resorte","lbl_neck":"Altura de Corte:","lbl_tilt":"Inclinación (°)","lbl_hscale":"Escala Cabeza (×)","lbl_bclr":"Holgura PIP (mm)","lbl_spring":"Tipo de Resorte","spr_s":"Resorte S Flexible Plano (Máxima Durabilidad PLA/PETG)","spr_helical":"Resorte Helicoidal Imprimible 3D","spr_metal":"Solo Soportes p/ Resorte Metálico (8-12mm)","lbl_sdia":"Ø Cavidad (mm)","lbl_sdep":"Prof. Cavidad (mm)","badge_csg":"CSG 0-Errores","btn_export_3mf":"Exportar .3MF Listo","status_ready":"Listo. Gira el modelo 3D, arrastra los cortes o suelta un .STL/.3MF.","theme_tip":"Cambiar Tema Claro / Oscuro","tip_pct":"Posición % a lo largo del eje","tip_del":"Eliminar corte","w_float":"¡Flota! ","w_gap_float":"¡Hueco! ","w_islands":"¡Islas! ","w_close":"¡Cerca! ","w_tip":"¡Punta! ","w_thin_bad":"¡Fino! ","w_thin":"Fino ","r_z_split":"Solo Dividir en el eje Z vertical deja la parte superior flotando — cambia a Pasador-Ranura, Eslabón o Rótula.","r_gap_float":"Cruza {n} partes separadas con hueco vacío en el centro — ¡la bisagra flotará o se soltará!","r_islands":"Cruza {n} regiones desconectadas — ¡los fragmentos externos se desprenderán! Mueve el corte a una zona sólida.","r_close":"Muy cerca del corte vecino ({d} mm) — los segmentos se fusionarán o romperán.","r_tip":"Muy cerca del extremo ({p}%) — muévelo hacia adentro para mantener la punta sólida.","r_thin_bad":"Sección ({w}×{h} mm) demasiado fina para {j} — arrastra a una zona más gruesa.","r_thin_ok":"Zona estrecha ({w}×{h} mm) — micro-bisagra adaptativa se ajustará dentro de las paredes.","cut_lbl":"Corte","more_lbl":"más","adv_alert":"Alerta de Posición: ","adv_adapt":"Ajuste Adaptativo: ","adv_all_ok":"Los {n} cortes están en secciones sólidas (eje {ax} · rango de {sp} mm).","bb_thin":"Cuello muy fino ({w}×{h} mm) en {p}% — mueve el plano de corte a una zona más ancha.","bb_clamp":"Ancho del cuello {nw} mm en {p}% — cavidad y resorte se ajustarán a Ø{ms} mm para proteger las paredes.","bb_ok":"Cuello sólido ({w}×{h} mm) en {p}% — cavidad Ø{sd} mm encaja perfectamente.","hud_ax_x":"EJE X (HORIZONTAL)","hud_ax_y":"EJE Y (PROFUNDIDAD)","hud_ax_z":"EJE Z (VERTICAL)","hud_cuts":"CORTES","hud_neck":"CORTE CUELLO","est_flexi":"{c} cortes · {s} segmentos · eje {ax}","est_head":"Cabeza","spr_s_short":"Resorte S","spr_h_short":"Resorte Helicoidal","spr_m_short":"Soporte Metálico","msg_max_cuts":"Máximo de 11 cortes (12 segmentos) alcanzado.","msg_reading":"Leyendo {f} y generando vista 3D...","msg_saved":"Preset guardado localmente.","msg_save_unavail":"Guardado no disponible en esta ventana.","msg_no_preset":"No se encontró ningún preset guardado.","msg_restored":"Preset restaurado.","msg_load_err":"No se pudo cargar el preset.","msg_running":"Ejecutando motor CSG 3D ({fmt})...","msg_load_fail":"Error al cargar la malla.","msg_loaded":"Cargado {l} ({t} triángulos).","msg_gen_fail":"Error en la generación.","lbl_tris":"triángulos","lbl_open_edges":"aristas abiertas","lbl_custom_mesh":"Malla Personalizada"},"de":{"btn_save":"Speichern","btn_load":"Laden","starters":"1-Klick-Vorlagen:","rec_slug":"Flexi-Schnecke (X · 6 Segs)","rec_dino":"Flexi-Dino (X · Gemischt)","rec_vert":"Stehender Flexi (Z · Vertikal)","rec_chibi":"Chibi-Wackelkopf (S-Feder)","rec_bust":"Büsten-Wackelkopf (Spirale)","tab_flexi":"3-Achsen Auto-Flexi (PIP)","tab_bobble":"STL zu Wackelkopf","sec_source":"1. Interaktives 3D-Modell & Schnitte","badge_starter_slug":"Flexi-Schnecke Vorlage","drop_title":".STL oder .3MF hier ablegen (oder klicken)","drop_sub":"100% offline · Echte 3D-Vorschau · X / Y / Z-Schnitte","st_slug":"Flexi-Schnecke Vorlage (112mm)","st_dino":"Flexi-Dino Silhouette (108mm)","st_chibi":"Chibi-Figur Vorlage (94mm)","st_bust":"Klassische Büste Vorlage (104mm)","btn_load_starter":"Vorlage laden","cam_iso":"3D-Orbit","cam_front":"Vorne (X-Z)","cam_side":"Seite (Y-Z)","cam_top":"Oben (X-Y)","prev_hint":"Hintergrund ziehen zum Drehen · Griffe ziehen für Schnitte","leg_ok":"OK","leg_thin":"Dünn","leg_risky":"Riskant","sec_flexi":"2. 3-Achsen Gelenk-Studio","lbl_axis":"Schnittachse","ax_x":"Entlang X (Horizontal)","ax_y":"Entlang Y (Tiefe)","ax_z":"Entlang Z (Vertikal)","lbl_segs":"Auto-Segmente","lbl_joint":"Standard-Gelenk","j_pin_slot":"Stift-in-Schlitz","j_chain_link":"Kettenglied","j_ball_socket":"Kugelgelenk","j_split_only":"Nur Teilen","lbl_gap":"Schnittspalt (mm)","lbl_clr":"PIP-Spiel (mm)","lbl_pin":"Pin / Kugel Ø (mm)","lbl_trim":"Flacher Boden (mm)","btn_dist":"Gleichmäßig verteilen","btn_add_cut":"+ Schnitt","lbl_per_cut":"Gelenk pro Schnitt (Klick/Ziehen in 3D)","btn_apply_all":"Auf alle anwenden","sec_bobble":"2. Hals-Schnitt & Feder","lbl_neck":"Halsschnitt-Höhe:","lbl_tilt":"Neigung (°)","lbl_hscale":"Kopfskala (×)","lbl_bclr":"PIP-Spiel (mm)","lbl_spring":"Federmechanismus","spr_s":"Flache S-Biegefeder (Beste Haltbarkeit PLA/PETG)","spr_helical":"3D-druckbare Spiralfeder","spr_metal":"Nur Halterungen für Metallfeder (8-12mm)","lbl_sdia":"Buchse Ø (mm)","lbl_sdep":"Tiefe (mm)","badge_csg":"0-Fehler CSG","btn_export_3mf":"Druckfertiges .3MF","status_ready":"Bereit. 3D-Modell drehen, Schnittebenen ziehen oder .STL/.3MF ablegen.","theme_tip":"Helles / Dunkles Design wechseln","tip_pct":"Position % entlang der Achse","tip_del":"Schnitt entfernen","w_float":"Schwebt! ","w_gap_float":"Lücke! ","w_islands":"Inseln! ","w_close":"Zu nah! ","w_tip":"Spitze! ","w_thin_bad":"Dünn! ","w_thin":"Dünn ","r_z_split":"Nur Teilen auf der Z-Achse lässt den Oberkörper schweben — wähle Stift-in-Schlitz, Kettenglied oder Kugelgelenk.","r_gap_float":"Kreuzt {n} getrennte Teile mit Luftspalt in der Mitte — Gelenk schwebt oder Teile lösen sich!","r_islands":"Kreuzt {n} getrennte Bereiche — äußere Fragmente brechen ab! Schnitt in eine durchgehende Zone verschieben.","r_close":"Zu nah am Nachbarschnitt ({d} mm) — Segmente verschmelzen oder brechen.","r_tip":"Zu nah am Modellende ({p}%) — nach innen verschieben für stabile Kappe.","r_thin_bad":"Querschnitt ({w}×{h} mm) zu dünn für stabiles {j} — in dickeren Bereich ziehen.","r_thin_ok":"Schmale Zone ({w}×{h} mm) — adaptives Mikro-Gelenk skaliert automatisch in den Wänden.","cut_lbl":"Schnitt","more_lbl":"weitere","adv_alert":"Positions-Warnung: ","adv_adapt":"Adaptive Anpassung: ","adv_all_ok":"Alle {n} Schnitte liegen in massiven Querschnitten ({ax}-Achse · {sp} mm).","bb_thin":"Sehr dünner Hals ({w}×{h} mm) bei {p}% — Schnittebene in breiteren Bereich verschieben.","bb_clamp":"Halsbreite {nw} mm bei {p}% — Buchse & Feder werden auf Ø{ms} mm begrenzt zum Wandschutz.","bb_ok":"Stabiler Hals ({w}×{h} mm) bei {p}% — Buchse Ø{sd} mm passt sauber.","hud_ax_x":"X-ACHSE (HORIZONTAL)","hud_ax_y":"Y-ACHSE (TIEFE)","hud_ax_z":"Z-ACHSE (VERTIKAL)","hud_cuts":"SCHNITTE","hud_neck":"HALSSCHNITT","est_flexi":"{c} Schnitte · {s} Segmente · {ax}-Achse","est_head":"Kopf","spr_s_short":"S-Biegefeder","spr_h_short":"Spiralfeder","spr_m_short":"Metall-Halter","msg_max_cuts":"Maximal 11 Schnitte (12 Segmente) erreicht.","msg_reading":"Lese {f} und erstelle 3D-Vorschau...","msg_saved":"Preset lokal gespeichert.","msg_save_unavail":"Speichern in dieser Ansicht nicht verfügbar.","msg_no_preset":"Kein gespeichertes Preset gefunden.","msg_restored":"Preset wiederhergestellt.","msg_load_err":"Preset konnte nicht geladen werden.","msg_running":"Starte 3D-CSG-Engine ({fmt})...","msg_load_fail":"Mesh konnte nicht geladen werden.","msg_loaded":"Geladen: {l} ({t} Dreiecke).","msg_gen_fail":"Erzeugung fehlgeschlagen.","lbl_tris":"Dreiecke","lbl_open_edges":"offene Kanten","lbl_custom_mesh":"Eigenes Mesh"},"fr":{"btn_save":"Sauver","btn_load":"Charger","starters":"Modèles 1-Clic:","rec_slug":"Limace Flexi (X · 6 Segs)","rec_dino":"Dino Flexi (X · Mixte)","rec_vert":"Flexi Debout (Z · Vertical)","rec_chibi":"Bobblehead Chibi (Ressort S)","rec_bust":"Bobblehead Buste (Hélice)","tab_flexi":"Auto-Flexi 3 Axes (PIP)","tab_bobble":"STL en Bobblehead","sec_source":"1. Modèle 3D Interactif & Coupes","badge_starter_slug":"Modèle Limace Flexi","drop_title":"Déposez un .STL ou .3MF ici (ou cliquez)","drop_sub":"100% hors-ligne · Aperçu 3D réel · Coupes X / Y / Z","st_slug":"Modèle Limace Flexi (112mm)","st_dino":"Silhouette Dino Flexi (108mm)","st_chibi":"Modèle Figurine Chibi (94mm)","st_bust":"Modèle Buste Classique (104mm)","btn_load_starter":"Charger Modèle","cam_iso":"Orbite 3D","cam_front":"Face (X-Z)","cam_side":"Côté (Y-Z)","cam_top":"Dessus (X-Y)","prev_hint":"Glisser le fond pour pivoter · Glisser les poignées pour couper","leg_ok":"OK","leg_thin":"Fin","leg_risky":"Risqué","sec_flexi":"2. Studio d'Articulations 3 Axes","lbl_axis":"Axe de Coupe","ax_x":"Selon X (Horizontal)","ax_y":"Selon Y (Profondeur)","ax_z":"Selon Z (Vertical)","lbl_segs":"Auto Segments","lbl_joint":"Joint par Défaut","j_pin_slot":"Pivot-Rainure","j_chain_link":"Maillon","j_ball_socket":"Rotule","j_split_only":"Couper Seulement","lbl_gap":"Jeu Coupe (mm)","lbl_clr":"Jeu PIP (mm)","lbl_pin":"Ø Pivot / Bille (mm)","lbl_trim":"Base Plate (mm)","btn_dist":"Répartir","btn_add_cut":"+ Coupe","lbl_per_cut":"Joint par Coupe (Clic ou Glisser en 3D)","btn_apply_all":"Appliquer à Tous","sec_bobble":"2. Coupe du Cou & Ressort","lbl_neck":"Hauteur Coupe:","lbl_tilt":"Inclinaison (°)","lbl_hscale":"Échelle Tête (×)","lbl_bclr":"Jeu PIP (mm)","lbl_spring":"Mécanisme Ressort","spr_s":"Ressort S Plat Souple (Meilleure Durabilité PLA/PETG)","spr_helical":"Ressort Hélicoïdal Imprimable 3D","spr_metal":"Supports Ressort Métal Uniquement (8-12mm)","lbl_sdia":"Ø Cavité (mm)","lbl_sdep":"Profondeur (mm)","badge_csg":"CSG 0-Erreur","btn_export_3mf":"Exporter .3MF Prêt","status_ready":"Prêt. Pivotez le modèle 3D, déplacez les coupes ou déposez un .STL/.3MF.","theme_tip":"Basculer Thème Clair / Sombre","tip_pct":"Position % sur l'axe","tip_del":"Supprimer la coupe","w_float":"Flotte ! ","w_gap_float":"Vide ! ","w_islands":"Îlots ! ","w_close":"Proche ! ","w_tip":"Bord ! ","w_thin_bad":"Fin ! ","w_thin":"Fin ","r_z_split":"Couper Seulement sur l'axe Z vertical laisse le haut flotter — choisissez Pivot-Rainure, Maillon ou Rotule.","r_gap_float":"Traverse {n} parties séparées avec un vide au centre — l'articulation flottera ou se détachera !","r_islands":"Traverse {n} régions séparées — les fragments externes se détacheront ! Déplacez vers une zone pleine.","r_close":"Trop proche de la coupe voisine ({d} mm) — les segments vont fusionner ou casser.","r_tip":"Trop proche de l'extrémité ({p}%) — déplacez vers l'intérieur.","r_thin_bad":"Section ({w}×{h} mm) trop fine pour {j} — glissez vers une zone plus épaisse.","r_thin_ok":"Zone étroite ({w}×{h} mm) — micro-charnière adaptative ajustée automatiquement.","cut_lbl":"Coupe","more_lbl":"de plus","adv_alert":"Alerte Placement : ","adv_adapt":"Ajustement Adaptatif : ","adv_all_ok":"Les {n} coupes reposent dans des sections pleines (axe {ax} · {sp} mm).","bb_thin":"Cou très fin ({w}×{h} mm) à {p}% — déplacez la coupe vers une section plus large.","bb_clamp":"Largeur du cou {nw} mm à {p}% — cavité & ressort limités à Ø{ms} mm pour protéger les parois.","bb_ok":"Cou solide ({w}×{h} mm) à {p}% — cavité Ø{sd} mm parfaitement adaptée.","hud_ax_x":"AXE X (HORIZONTAL)","hud_ax_y":"AXE Y (PROFONDEUR)","hud_ax_z":"AXE Z (VERTICAL)","hud_cuts":"COUPES","hud_neck":"COUPE COU","est_flexi":"{c} coupes · {s} segments · axe {ax}","est_head":"Tête","spr_s_short":"Ressort S","spr_h_short":"Ressort Hélicoïdal","spr_m_short":"Supports Métal","msg_max_cuts":"Maximum de 11 coupes (12 segments) atteint.","msg_reading":"Lecture de {f} et aperçu 3D...","msg_saved":"Préréglage enregistré.","msg_save_unavail":"Enregistrement indisponible dans cette vue.","msg_no_preset":"Aucun préréglage trouvé.","msg_restored":"Préréglage restauré.","msg_load_err":"Impossible de charger le préréglage.","msg_running":"Exécution du moteur CSG 3D ({fmt})...","msg_load_fail":"Échec du chargement du maillage.","msg_loaded":"Chargé : {l} ({t} triangles).","msg_gen_fail":"Échec de la génération.","lbl_tris":"triangles","lbl_open_edges":"arêtes ouvertes","lbl_custom_mesh":"Maillage Perso"},"zh":{"btn_save":"保存","btn_load":"加载","starters":"一键模板:","rec_slug":"关节鼻涕虫 (X · 6段)","rec_dino":"关节恐龙 (X · 混合)","rec_vert":"站立关节 (Z · 垂直)","rec_chibi":"Q版摇头公仔 (S弹簧)","rec_bust":"半身像摇头公仔 (螺旋)","tab_flexi":"三轴自动关节切片 (PIP)","tab_bobble":"STL 转摇头公仔","sec_source":"1. 交互式 3D 模型与切面","badge_starter_slug":"关节鼻涕虫模板","drop_title":"拖放 .STL 或 .3MF 文件到此处（或点击浏览）","drop_sub":"100% 离线 · 实时 3D 预览 · X / Y / Z 切割","st_slug":"关节鼻涕虫模板 (112mm)","st_dino":"关节恐龙剪影 (108mm)","st_chibi":"Q版人偶模板 (94mm)","st_bust":"经典半身像模板 (104mm)","btn_load_starter":"加载模板","cam_iso":"3D 旋转","cam_front":"正视 (X-Z)","cam_side":"侧视 (Y-Z)","cam_top":"顶视 (X-Y)","prev_hint":"拖动背景旋转 · 拖动控制点移动切面","leg_ok":"良好","leg_thin":"偏薄","leg_risky":"风险","sec_flexi":"2. 三轴关节工作室","lbl_axis":"切割轴","ax_x":"沿 X 轴（水平）","ax_y":"沿 Y 轴（纵深）","ax_z":"沿 Z 轴（垂直）","lbl_segs":"自动段数","lbl_joint":"默认关节","j_pin_slot":"销槽铰链","j_chain_link":"链环关节","j_ball_socket":"球窝关节","j_split_only":"仅分割","lbl_gap":"切缝 (mm)","lbl_clr":"间隙 (mm)","lbl_pin":"轴/球径 (mm)","lbl_trim":"平底修剪 (mm)","btn_dist":"均匀分布","btn_add_cut":"+ 添加切面","lbl_per_cut":"单切面关节配置（点击或 3D 拖动）","btn_apply_all":"应用到全部","sec_bobble":"2. 颈部切割与弹簧","lbl_neck":"颈部切割高度:","lbl_tilt":"倾角 (°)","lbl_hscale":"头部缩放 (×)","lbl_bclr":"间隙 (mm)","lbl_spring":"弹簧机构","spr_s":"扁平柔顺 S 型弹簧（PLA/PETG 最佳耐用度）","spr_helical":"3D 可打印螺旋弹簧","spr_metal":"仅商用金属弹簧安装座 (8-12mm)","lbl_sdia":"孔径 (mm)","lbl_sdep":"孔深 (mm)","badge_csg":"零误差 CSG","btn_export_3mf":"导出即打 .3MF","status_ready":"就绪。旋转 3D 模型、拖动切面或拖入 .STL/.3MF 文件。","theme_tip":"切换浅色 / 深色主题","tip_pct":"沿轴位置百分比","tip_del":"删除切面","w_float":"悬空! ","w_gap_float":"空隙! ","w_islands":"孤岛! ","w_close":"过近! ","w_tip":"端部! ","w_thin_bad":"过薄! ","w_thin":"偏薄 ","r_z_split":"垂直 Z 轴选择“仅分割”会让上半身悬空脱离 — 请切换为销槽、链环或球窝关节。","r_gap_float":"切面穿过 {n} 个分离部分且中心为空隙 — 关节将悬空或脱落！","r_islands":"切面穿过 {n} 个不相连区域 — 外侧碎片将脱落！请移至单一实体区域。","r_close":"与相邻切面过近（{d} mm）— 分段可能粘连或断裂。","r_tip":"过于靠近模型端部（{p}%）— 请向内移动以保持端部牢固。","r_thin_bad":"截面（{w}×{h} mm）过薄，无法容纳牢固的{j} — 请移至更厚区域。","r_thin_ok":"较窄区域（{w}×{h} mm）— 自适应微型关节将自动缩放适配壁厚。","cut_lbl":"切面","more_lbl":"项更多","adv_alert":"位置警告：","adv_adapt":"自适应适配：","adv_all_ok":"全部 {n} 个切面均位于实体截面内（{ax} 轴 · 跨度 {sp} mm）。","bb_thin":"{p}% 处颈部过细（{w}×{h} mm）— 建议将切面移至更宽区域。","bb_clamp":"{p}% 处颈宽 {nw} mm — 孔洞与弹簧将自动限制为 Ø{ms} mm 以保护外壁。","bb_ok":"{p}% 处颈部实体良好（{w}×{h} mm）— Ø{sd} mm 孔位匹配完美。","hud_ax_x":"X 轴（水平）","hud_ax_y":"Y 轴（纵深）","hud_ax_z":"Z 轴（垂直）","hud_cuts":"切面","hud_neck":"颈部切面","est_flexi":"{c} 个切面 · {s} 段 · {ax} 轴","est_head":"头部","spr_s_short":"S型柔顺弹簧","spr_h_short":"螺旋弹簧","spr_m_short":"金属弹簧座","msg_max_cuts":"已达上限 11 个切面（12 段）。","msg_reading":"正在读取 {f} 并生成 3D 预览...","msg_saved":"预设已本地保存。","msg_save_unavail":"当前视图不支持保存。","msg_no_preset":"未找到已保存的预设。","msg_restored":"已恢复保存的预设。","msg_load_err":"无法加载预设。","msg_running":"正在运行 3D CSG 布尔引擎 ({fmt})...","msg_load_fail":"加载网格失败。","msg_loaded":"已加载 {l}（{t} 三角面）。","msg_gen_fail":"生成失败。","lbl_tris":"三角面","lbl_open_edges":"开放边","lbl_custom_mesh":"自定义网格"},"ja":{"btn_save":"保存","btn_load":"読込","starters":"ワンクリック:","rec_slug":"フレキシナメクジ (X · 6分割)","rec_dino":"フレキシ恐竜 (X · 複合)","rec_vert":"直立フレキシ (Z · 縦)","rec_chibi":"ちびボブルヘッド (Sバネ)","rec_bust":"胸像ボブルヘッド (螺旋)","tab_flexi":"3軸オートフレキシ (PIP)","tab_bobble":"ボブルヘッド作成","sec_source":"1. 3Dモデル＆カット面","badge_starter_slug":"フレキシナメクジ雛形","drop_title":".STL または .3MF をドロップ（またはクリック）","drop_sub":"100%オフライン · リアルタイム3D · X / Y / Zカット","st_slug":"フレキシナメクジ (112mm)","st_dino":"フレキシ恐竜 (108mm)","st_chibi":"ちびフィギュア (94mm)","st_bust":"クラシック胸像 (104mm)","btn_load_starter":"雛形読込","cam_iso":"3D回転","cam_front":"正面 (X-Z)","cam_side":"側面 (Y-Z)","cam_top":"上面 (X-Y)","prev_hint":"背景ドラッグで回転 · ハンドルでカット面を移動","leg_ok":"OK","leg_thin":"薄い","leg_risky":"注意","sec_flexi":"2. 3軸ジョイントスタジオ","lbl_axis":"カット軸","ax_x":"X軸に沿う（水平）","ax_y":"Y軸に沿う（奥行）","ax_z":"Z軸に沿う（垂直）","lbl_segs":"自動分割数","lbl_joint":"標準ジョイント","j_pin_slot":"ピン＆スロット","j_chain_link":"チェーンリンク","j_ball_socket":"ボールジョイント","j_split_only":"分割のみ","lbl_gap":"カット隙間 (mm)","lbl_clr":"クリアランス (mm)","lbl_pin":"ピン/球 Ø (mm)","lbl_trim":"底面カット (mm)","btn_dist":"均等配置","btn_add_cut":"+ カット追加","lbl_per_cut":"カット別ジョイント設定（3Dでクリック/ドラッグ）","btn_apply_all":"全てに適用","sec_bobble":"2. 首カット＆スプリング","lbl_neck":"首カット高さ:","lbl_tilt":"傾斜 (°)","lbl_hscale":"頭スケール (×)","lbl_bclr":"クリアランス (mm)","lbl_spring":"スプリング種類","spr_s":"平面S字コンプライアントバネ（PLA/PETG最適）","spr_helical":"3Dプリント螺旋スプリング","spr_metal":"市販金属バネ用ソケットのみ (8-12mm)","lbl_sdia":"穴径 (mm)","lbl_sdep":"深さ (mm)","badge_csg":"エラー0 CSG","btn_export_3mf":".3MF を出力","status_ready":"準備完了。3Dモデルを回転、カット面をドラッグ、または .STL/.3MF をドロップしてください。","theme_tip":"ライト / ダークテーマ切替","tip_pct":"軸に沿った位置 (%)","tip_del":"カットを削除","w_float":"浮遊! ","w_gap_float":"空隙! ","w_islands":"分離! ","w_close":"近すぎ! ","w_tip":"端部! ","w_thin_bad":"薄すぎ! ","w_thin":"薄い ","r_z_split":"垂直Z軸で「分割のみ」にすると上部が宙に浮きます — ピン＆スロット、チェーン、ボールに変更してください。","r_gap_float":"中央に隙間のある{n}個の分離パーツを横断しています — ジョイントが浮くか外れます！","r_islands":"{n}個の分離領域を横断しています — 外側の破片が外れます！単一ボディ部へ移動してください。","r_close":"隣のカットに近すぎます（{d} mm）— セグメントが癒着または破損します。","r_tip":"モデル先端に近すぎます（{p}%）— 内側へ移動してください。","r_thin_bad":"断面（{w}×{h} mm）が{j}には薄すぎます — より厚い領域へ移動してください。","r_thin_ok":"狭い領域（{w}×{h} mm）— 適応マイクロヒンジが自動で壁内に収まります。","cut_lbl":"カット","more_lbl":"件他","adv_alert":"配置警告: ","adv_adapt":"自動調整: ","adv_all_ok":"全 {n} カットが安定した断面に配置されています（{ax}軸 · {sp} mm）。","bb_thin":"{p}% の首が細すぎます（{w}×{h} mm）— より太い位置へカット面を移動してください。","bb_clamp":"{p}% の首幅は {nw} mm — 外壁保護のため穴とバネを Ø{ms} mm に自動制限します。","bb_ok":"{p}% の首断面は良好（{w}×{h} mm）— Ø{sd} mm ソケットが綺麗に収まります。","hud_ax_x":"X軸（水平）","hud_ax_y":"Y軸（奥行）","hud_ax_z":"Z軸（垂直）","hud_cuts":"カット","hud_neck":"首カット","est_flexi":"{c} カット · {s} 分割 · {ax}軸","est_head":"頭部","spr_s_short":"S字バネ","spr_h_short":"螺旋バネ","spr_m_short":"金属バネ座","msg_max_cuts":"最大11カット（12分割）に達しました。","msg_reading":"{f} を読込中（3Dプレビュー生成）...","msg_saved":"プリセットをローカル保存しました。","msg_save_unavail":"このビューでは保存できません。","msg_no_preset":"保存されたプリセットがありません。","msg_restored":"プリセットを復元しました。","msg_load_err":"プリセットを読み込めませんでした。","msg_running":"3D CSGエンジン実行中 ({fmt})...","msg_load_fail":"メッシュの読込に失敗しました。","msg_loaded":"読込完了: {l}（{t} ポリゴン）。","msg_gen_fail":"生成に失敗しました。","lbl_tris":"ポリゴン","lbl_open_edges":"開放エッジ","lbl_custom_mesh":"カスタムメッシュ"}};
 
 const JOINT_LABELS = {
   pin_slot: "Pin-Slot",
@@ -1918,9 +2023,25 @@ function post(obj) {
   else if (window.parent && window.parent !== window) window.parent.postMessage(s, "*");
 }
 
+let curLang = "en";
+function tr(k, vars) {
+  let s = (I18N[curLang] && I18N[curLang][k]) || (I18N.en && I18N.en[k]) || k;
+  if (vars) { for (const vk in vars) s = s.split("{" + vk + "}").join(String(vars[vk])); }
+  return s;
+}
+function jointLabel(st) { return tr("j_" + st); }
 function applyLang(lang) {
-  const dict = I18N[lang] || I18N.en;
-  document.querySelectorAll("[data-i18n]").forEach(el => { const k = el.getAttribute("data-i18n"); if (dict[k]) el.textContent = dict[k]; });
+  curLang = I18N[lang] ? lang : "en";
+  const dict = I18N[curLang];
+  document.querySelectorAll("[data-i18n]").forEach(el => {
+    const k = el.getAttribute("data-i18n");
+    const v = (dict && dict[k]) || (I18N.en && I18N.en[k]);
+    if (v) el.textContent = v;
+  });
+  const bt = document.getElementById("btnTheme");
+  if (bt) bt.title = tr("theme_tip");
+  if (cuts && cuts.length) renderCutList();
+  drawViewport();
 }
 
 function setStatus(msg, cls) {
@@ -2005,26 +2126,26 @@ function evaluateCut(idx) {
 
   let level = "ok", reason = "", badgeTag = "";
   if (axis === "z" && c.style === "split_only") {
-    level = "bad"; badgeTag = "Float! ";
-    reason = "Split Only on Vertical Z-axis leaves the upper body floating disconnected in mid-air — switch to Pin-in-Slot, Chain-Link, or Ball-in-Socket.";
+    level = "bad"; badgeTag = tr("w_float");
+    reason = tr("r_z_split");
   } else if (cs.islands >= 2 && cs.centerSolid === 0) {
-    level = "bad"; badgeTag = "Gap/Float! ";
-    reason = "Crosses " + cs.islands + " separate parts with an empty air gap in the center (e.g. separate legs) — hinge will float or pieces will detach!";
+    level = "bad"; badgeTag = tr("w_gap_float");
+    reason = tr("r_gap_float", {n: cs.islands});
   } else if (cs.islands >= 2) {
-    level = "bad"; badgeTag = cs.islands + " Islands! ";
-    reason = "Crosses " + cs.islands + " disconnected regions (e.g. hanging arms, ears, or tips) — outer fragments will break off floating! Move cut to a single-body zone.";
+    level = "bad"; badgeTag = cs.islands + " " + tr("w_islands");
+    reason = tr("r_islands", {n: cs.islands});
   } else if (minDistMm < gap + 3.2) {
-    level = "bad"; badgeTag = "Close! ";
-    reason = "Too close to neighbor cut (" + minDistMm.toFixed(1) + " mm) — segments will merge or break.";
+    level = "bad"; badgeTag = tr("w_close");
+    reason = tr("r_close", {d: minDistMm.toFixed(1)});
   } else if (c.pct < 7 || c.pct > 93) {
-    level = "bad"; badgeTag = "Tip! ";
-    reason = "Too close to model tip (" + c.pct.toFixed(0) + "%) — move inward so the end cap stays solid.";
+    level = "bad"; badgeTag = tr("w_tip");
+    reason = tr("r_tip", {p: c.pct.toFixed(0)});
   } else if (c.style !== "split_only" && minDim < 5.0) {
-    level = "bad"; badgeTag = "Thin! ";
-    reason = "Cross-section (" + cs.w + "×" + cs.h + " mm) is too thin for a strong " + JOINT_LABELS[c.style] + " — drag to a thicker area.";
+    level = "bad"; badgeTag = tr("w_thin_bad");
+    reason = tr("r_thin_bad", {w: cs.w, h: cs.h, j: jointLabel(c.style)});
   } else if (c.style !== "split_only" && (minDim < Math.max(7.5, pinD * 1.85))) {
-    level = "thin"; badgeTag = "Thin ";
-    reason = "Narrow zone (" + cs.w + "×" + cs.h + " mm) — adaptive micro-hinge will auto-scale inside the walls.";
+    level = "thin"; badgeTag = tr("w_thin");
+    reason = tr("r_thin_ok", {w: cs.w, h: cs.h});
   }
   return { ...cs, level, reason, badgeTag };
 }
@@ -2039,24 +2160,24 @@ function renderCutList() {
 
   cuts.forEach((c, idx) => {
     const ev = evaluateCut(idx);
-    if (ev.level === "bad") badMsgs.push("Cut #" + (idx + 1) + " (" + c.pct.toFixed(0) + "%): " + ev.reason);
-    else if (ev.level === "thin") thinMsgs.push("Cut #" + (idx + 1) + " (" + c.pct.toFixed(0) + "%): " + ev.reason);
+    if (ev.level === "bad") badMsgs.push(tr("cut_lbl") + " #" + (idx + 1) + " (" + c.pct.toFixed(0) + "%): " + ev.reason);
+    else if (ev.level === "thin") thinMsgs.push(tr("cut_lbl") + " #" + (idx + 1) + " (" + c.pct.toFixed(0) + "%): " + ev.reason);
 
     const row = document.createElement("div");
     row.className = "cut-row" + (idx === selectedCut ? " sel" : "") + (ev.level === "bad" ? " bad" : (ev.level === "thin" ? " thin" : ""));
     row.innerHTML =
       '<span class="cut-idx">#' + (idx + 1) + '</span>' +
       '<select data-act="style" data-i="' + idx + '">' +
-        '<option value="pin_slot"' + (c.style === "pin_slot" ? " selected" : "") + '>Pin-in-Slot</option>' +
-        '<option value="chain_link"' + (c.style === "chain_link" ? " selected" : "") + '>Chain-Link</option>' +
-        '<option value="ball_socket"' + (c.style === "ball_socket" ? " selected" : "") + '>Ball-in-Socket</option>' +
-        '<option value="split_only"' + (c.style === "split_only" ? " selected" : "") + '>Split Only</option>' +
+        '<option value="pin_slot"' + (c.style === "pin_slot" ? " selected" : "") + '>' + tr("j_pin_slot") + '</option>' +
+        '<option value="chain_link"' + (c.style === "chain_link" ? " selected" : "") + '>' + tr("j_chain_link") + '</option>' +
+        '<option value="ball_socket"' + (c.style === "ball_socket" ? " selected" : "") + '>' + tr("j_ball_socket") + '</option>' +
+        '<option value="split_only"' + (c.style === "split_only" ? " selected" : "") + '>' + tr("j_split_only") + '</option>' +
       '</select>' +
-      '<input type="number" data-act="pct" data-i="' + idx + '" min="6" max="94" step="1" value="' + c.pct.toFixed(0) + '" title="Position % along axis">' +
+      '<input type="number" data-act="pct" data-i="' + idx + '" min="6" max="94" step="1" value="' + c.pct.toFixed(0) + '" title="' + tr("tip_pct") + '">' +
       '<span class="q-pill ' + (ev.level === "ok" ? "q-ok" : (ev.level === "thin" ? "q-thin" : "q-bad")) + '">' +
-        (ev.badgeTag || (ev.level === "ok" ? "OK " : "Risky ")) + ev.w + '×' + ev.h +
+        (ev.badgeTag || (ev.level === "ok" ? tr("leg_ok") + " " : tr("leg_risky") + " ")) + ev.w + '×' + ev.h +
       '</span>' +
-      '<button class="cut-del" data-act="del" data-i="' + idx + '" title="Remove cut">×</button>';
+      '<button class="cut-del" data-act="del" data-i="' + idx + '" title="' + tr("tip_del") + '">×</button>';
 
     row.addEventListener("click", e => {
       if (e.target.dataset.act === "del") {
@@ -2084,13 +2205,13 @@ function renderCutList() {
   const adv = document.getElementById("flexiAdvisor");
   if (badMsgs.length) {
     adv.className = "advisor show err";
-    adv.textContent = "Placement Alert: " + badMsgs[0] + (badMsgs.length > 1 ? " (+" + (badMsgs.length - 1) + " more)" : "");
+    adv.textContent = tr("adv_alert") + badMsgs[0] + (badMsgs.length > 1 ? " (+" + (badMsgs.length - 1) + " " + tr("more_lbl") + ")" : "");
   } else if (thinMsgs.length) {
     adv.className = "advisor show warn";
-    adv.textContent = "Adaptive Fit: " + thinMsgs[0];
+    adv.textContent = tr("adv_adapt") + thinMsgs[0];
   } else if (cuts.length) {
     adv.className = "advisor show ok";
-    adv.textContent = "All " + cuts.length + " cuts sit in solid cross-sections (" + axis.toUpperCase() + "-axis · " + span.toFixed(1) + " mm span).";
+    adv.textContent = tr("adv_all_ok", {n: cuts.length, ax: axis.toUpperCase(), sp: span.toFixed(1)});
   } else {
     adv.className = "advisor";
   }
@@ -2105,13 +2226,13 @@ function updateBobbleAdvisor() {
   const adv = document.getElementById("bobbleAdvisor");
   if (neckW < 6.0) {
     adv.className = "advisor show err";
-    adv.textContent = "Very thin neck (" + cs.w + "×" + cs.h + " mm) at " + pct + "% — consider moving the cut plane to a wider section.";
+    adv.textContent = tr("bb_thin", {w: cs.w, h: cs.h, p: pct});
   } else if (sdia > maxSafe) {
     adv.className = "advisor show warn";
-    adv.textContent = "Neck width is " + neckW.toFixed(1) + " mm at " + pct + "% — cavity & spring will auto-clamp to Ø" + maxSafe.toFixed(1) + " mm to protect outer walls.";
+    adv.textContent = tr("bb_clamp", {nw: neckW.toFixed(1), p: pct, ms: maxSafe.toFixed(1)});
   } else {
     adv.className = "advisor show ok";
-    adv.textContent = "Solid neck (" + cs.w + "×" + cs.h + " mm) at " + pct + "% — Ø" + sdia.toFixed(1) + " mm cavity fits cleanly.";
+    adv.textContent = tr("bb_ok", {w: cs.w, h: cs.h, p: pct, sd: sdia.toFixed(1)});
   }
 }
 
@@ -2277,10 +2398,10 @@ function drawViewport() {
       projectedHandles.push({ idx, sx: center.sx, sy: center.sy, u0x: pStart.sx, u0y: pStart.sy, u1x: pEnd.sx, u1y: pEnd.sy });
     });
 
-    const axisLabel = axis === "z" ? "Z-AXIS (VERTICAL)" : (axis === "y" ? "Y-AXIS (DEPTH)" : "X-AXIS (HORIZONTAL)");
+    const axisLabel = axis === "z" ? tr("hud_ax_z") : (axis === "y" ? tr("hud_ax_y") : tr("hud_ax_x"));
     ctx.fillStyle = "rgba(226,232,240,0.88)"; ctx.font = "700 10.5px system-ui,sans-serif";
-    ctx.fillText(axisLabel + " · " + cuts.length + " CUTS", 10, 16);
-    document.getElementById("estText").textContent = cuts.length + " cuts · " + (cuts.length + 1) + " segments · " + axis.toUpperCase() + "-axis";
+    ctx.fillText(axisLabel + " · " + cuts.length + " " + tr("hud_cuts"), 10, 16);
+    document.getElementById("estText").textContent = tr("est_flexi", {c: cuts.length, s: cuts.length + 1, ax: axis.toUpperCase()});
   } else {
     const pct = +document.getElementById("bb_pct").value || 54;
     const tilt = (+document.getElementById("bb_tilt").value || 0) * Math.PI / 180;
@@ -2306,9 +2427,9 @@ function drawViewport() {
     projectedNeck = { sy: pMid.sy, z0y: pBot.sy, z1y: pTop.sy };
 
     ctx.fillStyle = "#fde68a"; ctx.font = "700 11px system-ui,sans-serif";
-    ctx.fillText("NECK CUT " + pct + "% (" + (sz[2] * pct / 100).toFixed(1) + " mm · W=" + neckW.toFixed(1) + "mm)", 10, 16);
+    ctx.fillText(tr("hud_neck") + " " + pct + "% (" + (sz[2] * pct / 100).toFixed(1) + " mm · W=" + neckW.toFixed(1) + "mm)", 10, 16);
     const sp = document.getElementById("bb_spr").value;
-    document.getElementById("estText").textContent = "Head " + (+document.getElementById("bb_scale").value).toFixed(2) + "× · " + (sp === "compliant_s" ? "Compliant S-Spring" : (sp === "helical_coil" ? "Helical Spring" : "Metal Mounts"));
+    document.getElementById("estText").textContent = tr("est_head") + " " + (+document.getElementById("bb_scale").value).toFixed(2) + "× · " + (sp === "compliant_s" ? tr("spr_s_short") : (sp === "helical_coil" ? tr("spr_h_short") : tr("spr_m_short")));
     updateBobbleAdvisor();
   }
   document.getElementById("prevDim").textContent = sz[0] + " × " + sz[1] + " × " + sz[2] + " mm";
@@ -2402,7 +2523,7 @@ document.getElementById("fx_axis").addEventListener("change", () => {
 document.getElementById("fx_segs").addEventListener("change", () => distributeCuts(document.getElementById("fx_segs").value));
 document.getElementById("btnDistribute").addEventListener("click", () => distributeCuts(document.getElementById("fx_segs").value));
 document.getElementById("btnAddCut").addEventListener("click", () => {
-  if (cuts.length >= 11) { setStatus("Maximum 11 cuts (12 segments) reached.", "warn"); return; }
+  if (cuts.length >= 11) { setStatus(tr("msg_max_cuts"), "warn"); return; }
   const st = document.getElementById("fx_joint").value || "pin_slot";
   const pts = [0, ...cuts.map(c => c.pct).sort((a, b) => a - b), 100];
   let bestMid = 50, bestGap = 0;
@@ -2469,7 +2590,7 @@ dz.addEventListener("drop", e => { e.preventDefault(); dz.classList.remove("drag
 fi.addEventListener("change", () => { if (fi.files[0]) handleFile(fi.files[0]); });
 
 function handleFile(file) {
-  setStatus("Reading " + file.name + " & building 3D preview...", "");
+  setStatus(tr("msg_reading", {f: file.name}), "");
   const reader = new FileReader();
   reader.onload = () => {
     const bytes = new Uint8Array(reader.result);
@@ -2487,25 +2608,25 @@ document.getElementById("btnSavePreset").addEventListener("click", () => {
     const data = { activeTab, cuts };
     document.querySelectorAll("input[id],select[id]").forEach(el => { if (el.id !== "fileInp") data[el.id] = el.value; });
     localStorage.setItem(LS_KEY, JSON.stringify(data));
-    setStatus("Preset saved locally.", "ok");
-  } catch (e) { setStatus("Save unavailable in this webview.", "warn"); }
+    setStatus(tr("msg_saved"), "ok");
+  } catch (e) { setStatus(tr("msg_save_unavail"), "warn"); }
 });
 document.getElementById("btnLoadPreset").addEventListener("click", () => {
   try {
     const raw = localStorage.getItem(LS_KEY);
-    if (!raw) { setStatus("No saved preset found.", "warn"); return; }
+    if (!raw) { setStatus(tr("msg_no_preset"), "warn"); return; }
     const data = JSON.parse(raw);
     Object.keys(data).forEach(k => { const el = document.getElementById(k); if (el && el.id !== "fileInp") el.value = data[k]; });
     if (Array.isArray(data.cuts)) cuts = data.cuts;
     document.getElementById("bb_pct_lbl").textContent = document.getElementById("bb_pct").value + "%";
     if (data.activeTab) setTab(data.activeTab);
     renderCutList(); drawViewport();
-    setStatus("Saved preset restored.", "ok");
-  } catch (e) { setStatus("Could not load saved preset.", "err"); }
+    setStatus(tr("msg_restored"), "ok");
+  } catch (e) { setStatus(tr("msg_load_err"), "err"); }
 });
 
 function triggerGenerate(fmt) {
-  setStatus("Running 3D CSG boolean engine (" + fmt.toUpperCase() + ")...", "");
+  setStatus(tr("msg_running", {fmt: fmt.toUpperCase()}), "");
   document.getElementById("btnGen3mf").disabled = true;
   if (activeTab === "flexi") {
     post({
@@ -2541,10 +2662,10 @@ function onBackendMessage(raw) {
   if (!d || typeof d !== "object") return;
   document.getElementById("btnGen3mf").disabled = false;
   if (d.type === "mesh_loaded") {
-    if (!d.ok) { setStatus(d.error || "Failed to load mesh.", "err"); return; }
+    if (!d.ok) { setStatus(d.error || tr("msg_load_fail"), "err"); return; }
     currentPreview = d.preview || currentPreview;
-    document.getElementById("meshBadge").textContent = d.label || "Custom Mesh";
-    document.getElementById("meshStats").textContent = (d.label || "Mesh") + " · " + d.info.triangles.toLocaleString() + " tris · " + d.info.open_edges + " open edges";
+    document.getElementById("meshBadge").textContent = d.label || tr("lbl_custom_mesh");
+    document.getElementById("meshStats").textContent = (d.label || "Mesh") + " · " + d.info.triangles.toLocaleString() + " " + tr("lbl_tris") + " · " + d.info.open_edges + " " + tr("lbl_open_edges");
     const wb = document.getElementById("warnBox");
     if (d.info.warnings && d.info.warnings.length) { wb.style.display = "flex"; wb.textContent = d.info.warnings.join(" | "); }
     else { wb.style.display = "none"; }
@@ -2554,9 +2675,9 @@ function onBackendMessage(raw) {
       setCam("front");
     }
     renderCutList(); drawViewport();
-    setStatus("Loaded " + d.label + " (" + d.info.triangles.toLocaleString() + " tris).", "ok");
+    setStatus(tr("msg_loaded", {l: d.label, t: d.info.triangles.toLocaleString()}), "ok");
   } else if (d.type === "result") {
-    if (!d.ok) { setStatus(d.message || "Generation failed.", "err"); return; }
+    if (!d.ok) { setStatus(d.message || tr("msg_gen_fail"), "err"); return; }
     setStatus(d.message, (d.meta && d.meta.cut_warnings && d.meta.cut_warnings.length) ? "warn" : "ok");
     if (d.b64_data) {
       const bin = atob(d.b64_data);
@@ -2650,7 +2771,7 @@ select,input{width:100%;padding:6px 8px;border-radius:6px;border:1px solid #3341
       <input type="number" id="cfg_clr" min="0.20" max="0.60" step="0.02" value="0.35">
     </div>
   </div>
-  <div class="note">Powered 100% offline by <b>manifold3d</b>, <b>numpy</b> &amp; <b>rectpack</b> inside OrcaSlicer 2.5+.</div>
+  <div class="note">Powered 100% offline by <b>manifold3d</b> &amp; <b>numpy</b> inside OrcaSlicer 2.5+.</div>
 </div>
 <script>
 const INIT_CFG = __INIT_CFG__;

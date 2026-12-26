@@ -1,8 +1,8 @@
-# Orca Flexi & Bobblehead Studio v1.1.0
+# Orca Flexi & Bobblehead Studio v1.1.1
 
 **100% offline, strictly Low-Risk 3D CSG studio for OrcaSlicer 2.5+** — built by [SevenLabs 3D](https://github.com/hdonin) (`@sevenlabs3d`).
 
-Powered by `manifold3d`, `numpy`, and `rectpack`, this unified single-file plugin turns any `.STL` or `.3MF` (or 4 built-in watertight starters) into **Print-in-Place Articulated Flexi toys** or **ready-to-print Bobbleheads** with zero open edges.
+Powered by `manifold3d`, `numpy`, and `built-in MaxRects-BSSF`, this unified single-file plugin turns any `.STL` or `.3MF` (or 4 built-in watertight starters) into **Print-in-Place Articulated Flexi toys** or **ready-to-print Bobbleheads** with zero open edges.
 
 ## Key Features
 
@@ -20,7 +20,7 @@ Powered by `manifold3d`, `numpy`, and `rectpack`, this unified single-file plugi
 ### 3. Module 2 — STL to Bobblehead Maker
 - Draggable 3D neck cut plane with configurable tilt angle (`-20°` to `+20°`) and independent head scaling (`1.00x`–`1.50x`).
 - Automatic neck-width cavity clamping to protect narrow necks from wall blowout.
-- **3 Spring Options**: Flat-printed **Compliant S-Spring** (PLA/PETG max durability), **3D-Printable Helical Coil Spring**, or **Commercial Metal Spring Mounts (8–12 mm)** — auto-nested on the build plate with `rectpack`.
+- **3 Spring Options**: Flat-printed **Compliant S-Spring** (PLA/PETG max durability), **3D-Printable Helical Coil Spring**, or **Commercial Metal Spring Mounts (8–12 mm)** — auto-nested on the build plate with `built-in MaxRects-BSSF`.
 
 ## Technical & Security Guarantee
 - **100% Offline & Low-Risk**: Zero network calls, zero subprocesses, zero shell/eval/exec, zero bare `open()` calls.

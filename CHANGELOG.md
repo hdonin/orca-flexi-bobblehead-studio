@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.1] - 2026-12-26
+
+### Fixed & Improved
+- **Complete 7-Language UI Localization:** Translated every starter preset, camera button, viewport legend, axis/joint/spring dropdown, per-cut row, placement advisor banner, 3D canvas HUD overlay, and status message across English, Portuguese, Spanish, German, French, Chinese, and Japanese.
+- **Windows 11 / OrcaSlicer 2.5.4 Activation Reliability:** Replaced the legacy `rectpack` sdist-only dependency with a built-in pure-Python **MaxRects-BSSF** 2D plate nesting engine (zero sdist compilation step during `uv` activation).
+- **Forward-Compatible Dependencies:** Pinned `manifold3d<4` for consistent wheel-only installation across Windows, macOS, and Linux.
+
 ## [1.1.0] - 2026-12-23
 ### Fixed & Improved
 - **Matching Square Anti-Rotation Bobblehead Sockets for Compliant S-Springs:** Updated Bobblehead mode so Compliant S-Springs now generate matching square neck sockets (keeping the head facing forward with exact slip-fit clearance), while Helical Coil and Metal Spring modes keep round cylindrical sockets.
